@@ -100,7 +100,7 @@ cal_i18n["ru"] := Map(
     "zodiac", "Знак зодиака", "turns", "Исполнится", "turnsNow", "Исполняется", "turned", "Исполнилось",
     "todayWord", "сегодня", "inWord", "через", "daysWord", "дн.",
     "dateFmt", "{1}, {2} {3} {4} г.",
-    "save", "Сохранить", "delete", "Удалить",
+    "ok", "OK", "cancel", "Отмена", "delete", "Удалить",
     "createFail", "Не удалось записать файл:",
     "months", ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
                "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"],
@@ -118,7 +118,7 @@ cal_i18n["uk"] := Map(
     "zodiac", "Знак зодіаку", "turns", "Виповниться", "turnsNow", "Виповнюється", "turned", "Виповнилось",
     "todayWord", "сьогодні", "inWord", "через", "daysWord", "дн.",
     "dateFmt", "{1}, {2} {3} {4} р.",
-    "save", "Зберегти", "delete", "Видалити",
+    "ok", "OK", "cancel", "Скасувати", "delete", "Видалити",
     "createFail", "Не вдалося записати файл:",
     "months", ["Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень",
                "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень"],
@@ -136,7 +136,7 @@ cal_i18n["en"] := Map(
     "zodiac", "Zodiac sign", "turns", "Turns", "turnsNow", "Turns today", "turned", "Turned",
     "todayWord", "today", "inWord", "in", "daysWord", "days",
     "dateFmt", "{1}, {3} {2}, {4}",
-    "save", "Save", "delete", "Delete",
+    "ok", "OK", "cancel", "Cancel", "delete", "Delete",
     "createFail", "Could not write the file:",
     "months", ["January", "February", "March", "April", "May", "June",
                "July", "August", "September", "October", "November", "December"],
@@ -192,6 +192,9 @@ cal_notes := Map()          ; notes as read from the file: Map(year * 10000 + mo
 cal_hot := []               ; hover areas of the days with a birthday or a note: Map(x, y, w, h, tip)
 cal_cells := []             ; all day cells of the current window: [x, y, w, h, year * 10000 + month * 100 + day]
 cal_noteDlg := ""           ; the note dialog (empty if closed)
+cal_noteKey := 0            ; day of the note dialog
+cal_noteEdit := ""          ; its text field
+cal_noteBtn := ""           ; its "Save" button
 cal_lastClickKey := 0       ; day of the previous left click (for the double-click detection)
 cal_lastClickTick := 0
 cal_tipIdx := 0             ; index in cal_hot of the shown tooltip (0 = none)
@@ -777,6 +780,11 @@ cal_BindKeys() {
     HotIf(cal_MouseInWindow)            ; the wheel works only with the mouse over the window
     try Hotkey("WheelUp", cal_Prev, "On")
     try Hotkey("WheelDown", cal_Next, "On")
+    key := Trim(cal_saveKey)
+    if (key != "") {
+        HotIf(cal_NoteActive)           ; the same key saves the note in the note dialog
+        try Hotkey(key, cal_NoteCtrlS, "On")
+    }
     HotIf()
 }
 
@@ -1033,7 +1041,7 @@ cal_OnClick(wParam, lParam, msg, hwnd) {
 
 ; Small dialog with the note of a day (key = year * 10000 + month * 100 + day)
 cal_EditNote(key) {
-    global cal_noteDlg
+    global cal_noteDlg, cal_noteKey, cal_noteEdit, cal_noteBtn
     if (!IsObject(cal_gui) || IsObject(cal_noteDlg))
         return
     y := key // 10000
@@ -1061,18 +1069,48 @@ cal_EditNote(key) {
         , StrReplace(old, "`n", "`r`n"))
     by := pad + edH + pad
     btnDel := dlg.Add("Button", Format("x{} y{} w{} h{}", pad, by, btnW, btnH), cal_T("delete"))
-    btnSave := dlg.Add("Button", Format("x{} y{} w{} h{}", pad + edW - btnW, by, btnW, btnH), cal_T("save"))
+    btnSave := dlg.Add("Button", Format("x{} y{} w{} h{}", pad + edW - 2 * btnW - pad, by, btnW, btnH), cal_T("ok"))
+    btnCancel := dlg.Add("Button", Format("x{} y{} w{} h{}", pad + edW - btnW, by, btnW, btnH), cal_T("cancel"))
+    btnCancel.OnEvent("Click", cal_NoteClose)   ; the only way to leave without saving
     btnDel.OnEvent("Click", cal_NoteSave.Bind(key, ""))      ; no edit control = delete the note
     btnSave.OnEvent("Click", cal_NoteSave.Bind(key, ed))
-    dlg.OnEvent("Escape", cal_NoteClose)
-    dlg.OnEvent("Close", cal_NoteClose)
+    ; "OK" is available only while there is some text, "Delete" only if the day has a note
+    btnSave.Enabled := (old != "")
+    btnDel.Enabled := (old != "")
+    ed.OnEvent("Change", (*) => btnSave.Enabled := (Trim(ed.Value, "`r`n `t") != ""))
+    dlg.OnEvent("Escape", cal_NoteAuto)         ; Esc and the close button save, too
+    dlg.OnEvent("Close", cal_NoteAuto)
     if cal_dark
-        cal_ApplyDarkMode(dlg, [btnDel, btnSave])
+        cal_ApplyDarkMode(dlg, [btnDel, btnSave, btnCancel])
 
     ToolTip()
     cal_gui.Opt("+Disabled")                    ; modal: the calendar cannot be rebuilt under the dialog
     cal_noteDlg := dlg
+    cal_noteKey := key, cal_noteEdit := ed, cal_noteBtn := btnSave
     dlg.Show(Format("w{} h{}", edW + 2 * pad, by + btnH + pad))
+    ; EM_SETSEL: caret at the very end, nothing selected (a huge position is clamped to the end;
+    ; the length of ed.Value cannot be used, it counts a line break as 1 character instead of 2)
+    SendMessage(0xB1, 0x7FFFFFFF, 0x7FFFFFFF, ed)
+}
+
+; Esc / close button of the note dialog: saves the text if there is any (an empty field never deletes
+; a note this way - that is what the "Delete" button is for)
+cal_NoteAuto(*) {
+    if (IsObject(cal_noteDlg) && Trim(cal_noteEdit.Value, "`r`n `t") != "")
+        cal_NoteSave(cal_noteKey, cal_noteEdit)
+    else
+        cal_NoteClose()
+}
+
+; Ctrl+S in the note dialog = the "OK" button
+cal_NoteCtrlS(*) {
+    if (IsObject(cal_noteDlg) && cal_noteBtn.Enabled)
+        cal_NoteSave(cal_noteKey, cal_noteEdit)
+}
+
+; True while the note dialog is the active window
+cal_NoteActive(*) {
+    return IsObject(cal_noteDlg) && WinActive("ahk_id " cal_noteDlg.Hwnd)
 }
 
 ; Closes the note dialog and gives the calendar back
@@ -1088,7 +1126,7 @@ cal_NoteClose(*) {
         WinActivate("ahk_id " cal_gui.Hwnd)
 }
 
-; "Save" / "Delete" in the note dialog (ed = "" for Delete): writes the ini file; empty text deletes the note
+; "OK" / "Delete" in the note dialog (ed = "" for Delete): writes the ini file; empty text deletes the note
 cal_NoteSave(key, ed, *) {
     global cal_notes
     text := IsObject(ed) ? Trim(StrReplace(ed.Value, "`r`n", "`n"), "`n `t") : ""
@@ -1097,14 +1135,19 @@ cal_NoteSave(key, ed, *) {
     y := key // 10000
     m := Mod(key // 100, 100)
     d := Mod(key, 100)
+    if (text != "" && cal_notes.Has(key) && cal_notes[key] = text) {
+        cal_Build(cal_year)                     ; nothing changed: no need to touch the file
+        return
+    }
     line := (text = "") ? "" : Format("{:02}.{:02}.{:04}=", d, m, y) cal_Escape(text)
     if !cal_IniPut("notes", (k) => cal_SameDate(k, y, m, d), line) {
         MsgBox(cal_T("createFail") "`n`n" cal_iniPath, cal_T("title"), "Iconx")
         return
     }
-    if (text = "")
-        cal_notes.Delete(key)
-    else
+    if (text = "") {
+        if cal_notes.Has(key)
+            cal_notes.Delete(key)
+    } else
         cal_notes[key] := text
     cal_Build(cal_year)
 }
