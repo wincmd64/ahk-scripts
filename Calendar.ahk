@@ -1,41 +1,49 @@
 #Requires AutoHotkey v2.0
 
 /*
-CALENDAR. Optionally marks birthdays from a plain data file.
+CALENDAR. A year calendar with birthdays and notes.
 
-DATA FILE (birthdays, optional)
-  Any plain text file in UTF-8 encoding; the extension does not matter (.csv, .txt, ...).
-  One person per line, with two fields: full name and birth date:
+DATA AND SETTINGS FILE (Calendar.ini)
+  A UTF-8 text file next to this script (or exe) with the same name and the .ini extension.
+  It is created with a small sample at the first start. Lines starting with ; are comments.
+  Dates are DD.MM.YYYY (YYYY-MM-DD also works).
 
-      Full name;Birth date
-      Ivanov Ivan Ivanovich;03.01.1987
-      Petrova Anna;1990-05-21
+      [birthdays]
+      03.01.1987=Ivanov Ivan Ivanovich
+      21.05.1990=Petrova Anna
+      [notes]
+      24.12.2026=Buy a present\nCall mom
+      [settings]
+      dimPast=1
 
-  - Delimiter: semicolon, comma or Tab (detected for each line).
-  - Date: DD.MM.YYYY, DD/MM/YYYY or YYYY-MM-DD.
-  - A header line is optional and can say anything: every line whose second field
-    is not a valid date is skipped.
-  - Empty lines are ignored. A missing file simply means no birthdays are shown;
-    F2 offers to create a sample file.
-  - Born on Feb 29: the birthday is shown on Mar 1 in non-leap years.
+  [birthdays]  date=full name. Born on Feb 29: the birthday is shown on Mar 1 in non-leap years.
+               The same date may be on several lines.
+  [notes]      date=text for that exact day (one note per day). A line break is written as \n,
+               a backslash as \\. Double-click a day to add, edit or delete (empty text) its note.
+               A note is drawn as a square, a birthday as a circle; a day can have both.
+  [settings]   Written by the View menu: dimPast, layout (4x3 or 3x4), weekNumbers, curWeek,
+               lang (en, ru or uk - only after it was picked in the menu) and theme (dark or
+               light - only after it was switched in the menu). They override the defaults below.
 
 KEYS (while the Calendar window is active)
   Left / PgUp / Wheel up      previous year
   Right / PgDn / Wheel down   next year
   Home                        current year
   F1                          toggle gray headers of past months
-  F5                          re-read the data file
-  F2                          edit the data file in Notepad (offers to create it if missing)
+  F5                          re-read Calendar.ini
+  F2                          edit Calendar.ini in Notepad
   Ctrl+P                      print (through a temporary picture)
   Ctrl+S                      save as a PNG picture
+  Double-click on a day       add / edit the note of that day
   Esc                         close
 */
 
 
 ; ============================ Settings ============================
 
-; Path to the birthdays file (default: next to this file). Empty = no birthdays
-cal_csvPath := RegExReplace(A_LineFile, "[^\\]+$") "birthdays.csv"
+; Data and settings file: this file's name with the .ini extension (Calendar.ahk -> Calendar.ini).
+; Values saved there by the View menu ([settings]) override the defaults below
+cal_iniPath := RegExReplace(A_LineFile, "\.[^.\\]*$") ".ini"
 
 cal_lang := "system"                ; "system" (Windows display language), "en", "ru" or "uk"
 cal_theme := "system"               ; "system" (follow the Windows app theme), "dark" or "light"
@@ -43,6 +51,7 @@ cal_fontSize := 9                   ; Font size (pt) of the whole Calendar windo
 cal_cols := 4                       ; Layout: 4 -> 4x3 (default) or 3 -> 3x4 (the "4x3" check mark in the View menu switches it)
 cal_weekNumbers := 0                ; Show ISO week numbers to the left of every month: 1 = yes, 0 = no
 cal_dimPast := 0                    ; Gray out the headers of past months: 1 = yes, 0 = no (F1 toggles it on the fly)
+cal_curWeek := 0                    ; Highlight the current week (the whole row) with a very pale band: 1 = yes, 0 = no
 
 ; Keys (any AutoHotkey key name, e.g. "F5" or "^r"); empty = no key.
 ; They work only while the Calendar window is active
@@ -75,6 +84,10 @@ cal_colorJubilee := 0xE0A000        ; circle around a jubilee birthday (every 10
 cal_colorJubileeDark := 0xFFC933
 cal_colorPast := 0x9AA0A6           ; header of a past month (when cal_dimPast is on)
 cal_colorPastDark := 0x4A4D52
+cal_colorNote := 0x00897B           ; square around a day with a note
+cal_colorNoteDark := 0x4DD0C0
+cal_colorWeekBand := 0xEAF1FB       ; pale band of the current week
+cal_colorWeekBandDark := 0x2B3340
 
 
 ; ------------------------- Translations ---------------------------
@@ -82,13 +95,13 @@ cal_i18n := Map()
 cal_i18n["ru"] := Map(
     "title", "Календарь", "today", "Сегодня",
     "menuView", "Вид", "refresh", "Обновить", "darkTheme", "Тёмная тема", "weekNumbers", "Номера недель",
-    "dimPast", "Серые прошедшие месяцы", "edit", "Редактировать файл",
+    "dimPast", "Серые прошедшие месяцы", "curWeek", "Выделять текущую неделю", "edit", "Редактировать ini-файл",
     "print", "Печать…", "savePic", "Сохранить как картинку…", "picFail", "Не удалось сохранить картинку.",
     "zodiac", "Знак зодиака", "turns", "Исполнится", "turnsNow", "Исполняется", "turned", "Исполнилось",
     "todayWord", "сегодня", "inWord", "через", "daysWord", "дн.",
     "dateFmt", "{1}, {2} {3} {4} г.",
-    "createAsk", "Файл с днями рождения не найден. Создать пример?",
-    "createFail", "Не удалось создать файл:",
+    "save", "Сохранить", "delete", "Удалить",
+    "createFail", "Не удалось записать файл:",
     "months", ["Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
                "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"],
     "monthsGen", ["января", "февраля", "марта", "апреля", "мая", "июня",
@@ -100,13 +113,13 @@ cal_i18n["ru"] := Map(
 cal_i18n["uk"] := Map(
     "title", "Календар", "today", "Сьогодні",
     "menuView", "Вигляд", "refresh", "Оновити", "darkTheme", "Темна тема", "weekNumbers", "Номери тижнів",
-    "dimPast", "Сірі минулі місяці", "edit", "Редагувати файл",
+    "dimPast", "Сірі минулі місяці", "curWeek", "Виділяти поточний тиждень", "edit", "Редагувати ini-файл",
     "print", "Друк…", "savePic", "Зберегти як картинку…", "picFail", "Не вдалося зберегти картинку.",
     "zodiac", "Знак зодіаку", "turns", "Виповниться", "turnsNow", "Виповнюється", "turned", "Виповнилось",
     "todayWord", "сьогодні", "inWord", "через", "daysWord", "дн.",
     "dateFmt", "{1}, {2} {3} {4} р.",
-    "createAsk", "Файл із днями народження не знайдено. Створити приклад?",
-    "createFail", "Не вдалося створити файл:",
+    "save", "Зберегти", "delete", "Видалити",
+    "createFail", "Не вдалося записати файл:",
     "months", ["Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень",
                "Липень", "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень"],
     "monthsGen", ["січня", "лютого", "березня", "квітня", "травня", "червня",
@@ -118,13 +131,13 @@ cal_i18n["uk"] := Map(
 cal_i18n["en"] := Map(
     "title", "Calendar", "today", "Today",
     "menuView", "View", "refresh", "Refresh", "darkTheme", "Dark theme", "weekNumbers", "Week numbers",
-    "dimPast", "Gray past months", "edit", "Edit data file",
+    "dimPast", "Gray past months", "curWeek", "Highlight current week", "edit", "Edit ini file",
     "print", "Print…", "savePic", "Save as picture…", "picFail", "Could not save the picture.",
     "zodiac", "Zodiac sign", "turns", "Turns", "turnsNow", "Turns today", "turned", "Turned",
     "todayWord", "today", "inWord", "in", "daysWord", "days",
     "dateFmt", "{1}, {3} {2}, {4}",
-    "createAsk", "The birthdays file was not found. Create a sample?",
-    "createFail", "Could not create the file:",
+    "save", "Save", "delete", "Delete",
+    "createFail", "Could not write the file:",
     "months", ["January", "February", "March", "April", "May", "June",
                "July", "August", "September", "October", "November", "December"],
     "monthsGen", ["January", "February", "March", "April", "May", "June",
@@ -151,10 +164,16 @@ cal_ResolveLang() {
     return (id = 0x19) ? "ru" : (id = 0x22) ? "uk" : "en"
 }
 
-; Today's long date for the window title, e.g. "Воскресенье, 8 ноября 2026 г."
+; Long date of a day (YYYYMMDD) for titles, e.g. "Воскресенье, 8 ноября 2026 г."
+cal_LongDate(ymd) {
+    wd := Mod(Integer(FormatTime(ymd, "WDay")) + 5, 7) + 1      ; 1 = Monday ... 7 = Sunday
+    return Format(cal_T("dateFmt"), cal_T("wdaysFull")[wd], Integer(SubStr(ymd, 7, 2))
+        , cal_T("monthsGen")[Integer(SubStr(ymd, 5, 2))], SubStr(ymd, 1, 4))
+}
+
+; Today's long date for the window title
 cal_TitleDate() {
-    wd := Mod(Integer(FormatTime(A_Now, "WDay")) + 5, 7) + 1      ; 1 = Monday ... 7 = Sunday
-    return Format(cal_T("dateFmt"), cal_T("wdaysFull")[wd], Integer(A_DD), cal_T("monthsGen")[Integer(A_MM)], A_YYYY)
+    return cal_LongDate(SubStr(A_Now, 1, 8))
 }
 ; ------------------------------------------------------------------
 
@@ -169,10 +188,17 @@ cal_langCode := "en"        ; interface language in use: "en", "ru" or "uk"
 cal_monthNames := []        ; 12 month names
 cal_dayNames := []          ; 7 weekday names, Monday first
 cal_people := []            ; birthdays as read from the file: Map(name, y, m, d)
-cal_hot := []               ; hover areas of the birthday days in the current window: Map(x, y, w, h, tip)
+cal_notes := Map()          ; notes as read from the file: Map(year * 10000 + month * 100 + day -> text)
+cal_hot := []               ; hover areas of the days with a birthday or a note: Map(x, y, w, h, tip)
+cal_cells := []             ; all day cells of the current window: [x, y, w, h, year * 10000 + month * 100 + day]
+cal_noteDlg := ""           ; the note dialog (empty if closed)
+cal_lastClickKey := 0       ; day of the previous left click (for the double-click detection)
+cal_lastClickTick := 0
 cal_tipIdx := 0             ; index in cal_hot of the shown tooltip (0 = none)
 cal_barBtns := []           ; the "View" and "Today" buttons (hidden while the window is captured for printing)
 cal_lastDir := ""           ; folder chosen last time in "Save as picture" (kept for the session)
+
+cal_EnsureIni()                         ; the first start creates Calendar.ini with a sample
 
 ; Run directly -> just open the window. #Included -> add the tray menu item (on top)
 if (A_LineFile = A_ScriptFullPath) {
@@ -190,21 +216,27 @@ cal_Show(*) {
     global cal_gui
 
     if IsObject(cal_gui) {
+        if IsObject(cal_noteDlg) {
+            WinActivate("ahk_id " cal_noteDlg.Hwnd)
+            return
+        }
         cal_gui.Restore()
-        cal_Refresh()                   ; also picks up changes of the data file
+        cal_Refresh()                   ; also picks up changes of the ini file
         return
     }
+    cal_LoadIni()
     cal_LoadLocale()
-    cal_LoadPeople()
     cal_BindKeys()
+    OnMessage(0x201, cal_OnClick)       ; WM_LBUTTONDOWN  } double-click on a day opens its note
+    OnMessage(0x203, cal_OnClick)       ; WM_LBUTTONDBLCLK }
     cal_Build(Integer(A_YYYY))
-    SetTimer(cal_HoverTick, 100)        ; tooltips for the birthdays
+    SetTimer(cal_HoverTick, 100)        ; tooltips for the birthdays and notes
 }
 
 ; Builds the window for the given year. If a window is already open, the new one
 ; appears at the same place and the old one is destroyed (this is how the year changes).
 cal_Build(year) {
-    global cal_gui, cal_year, cal_dark, cal_hot, cal_tipIdx, cal_barBtns
+    global cal_gui, cal_year, cal_dark, cal_hot, cal_cells, cal_tipIdx, cal_barBtns
 
     year := Min(Max(year, 1601), 9998)          ; range supported by FormatTime
     cal_dark := cal_IsDark()
@@ -216,6 +248,8 @@ cal_Build(year) {
         weekendColor := cal_colorWeekendDark
         bdColor := cal_colorBirthdayDark
         jubColor := cal_colorJubileeDark
+        noteColor := cal_colorNoteDark
+        bandColor := cal_colorWeekBandDark
     } else {
         bgColor := 0xFFFFFF
         textColor := 0x202020
@@ -223,6 +257,8 @@ cal_Build(year) {
         weekendColor := cal_colorWeekend
         bdColor := cal_colorBirthday
         jubColor := cal_colorJubilee
+        noteColor := cal_colorNote
+        bandColor := cal_colorWeekBand
     }
 
     ; All sizes are in real pixels (-DPIScale), scaled here once
@@ -233,6 +269,7 @@ cal_Build(year) {
     cw := Round(fs * 2.9 * sc)                  ; day cell width
     ch := Round(fs * 2.3 * sc)                  ; day cell height (also the birthday circle diameter)
     ringT := Max(2, Round(2 * sc))              ; birthday ring thickness
+    sqT := Max(1, Round(sc))                    ; note square thickness
     hh := Round(fs * 2.6 * sc)                  ; month header height
     wk := cal_weekNumbers ? cw : 0              ; week number column width
     blockW := wk + 7 * cw                       ; one month: width
@@ -250,11 +287,14 @@ cal_Build(year) {
     ; Birthdays of this year by day (key = month * 100 + day)
     curY := Integer(A_YYYY), curM := Integer(A_MM), curD := Integer(A_DD)
     byDay := cal_BirthdaysByDay(year)
+    todayOff := Mod(Integer(FormatTime(A_Now, "WDay")) + 5, 7)  ; 0 = Monday ... 6 = Sunday
+    curMonday := SubStr(DateAdd(SubStr(A_Now, 1, 8), -todayOff, "Days"), 1, 8)
     title := cal_TitleDate()
 
     ToolTip()                                   ; the old window is going away, so is its tooltip
     cal_tipIdx := 0
     cal_hot := []
+    cal_cells := []
 
     g := Gui("-Resize -MaximizeBox -DPIScale", title)
     g.BackColor := Format("{:06X}", bgColor)
@@ -298,6 +338,23 @@ cal_Build(year) {
         offset := Mod(wday + 5, 7)                      ; 0 = Monday ... 6 = Sunday
         nDays := cal_DaysInMonth(year, m)
 
+        ; The current week: a pale band over the whole row (drawn first, the cells go on top of it)
+        bandRows := Map()
+        if cal_curWeek {
+            loop 6 {
+                r := A_Index - 1
+                if (r * 7 - offset + 7 < 1 || r * 7 - offset + 1 > nDays)
+                    continue                    ; the row has no days of this month
+                try {
+                    if (SubStr(DateAdd(first, r * 7 - offset, "Days"), 1, 8) = curMonday) {
+                        bandRows[r] := true     ; a week split between two months is found in both
+                        g.Add("Text", Format("x{} y{} w{} h{} Background{:06X}",
+                            x0, y0 + hh + ch + r * ch, blockW, ch, bandColor), "")
+                    }
+                }
+            }
+        }
+
         ; Day cells
         loop nDays {
             d := A_Index
@@ -307,6 +364,11 @@ cal_Build(year) {
             x := x0 + wk + c * cw
             y := y0 + hh + ch + r * ch
             isToday := (year = curY && m = curM && d = curD)
+            nKey := year * 10000 + m * 100 + d
+            inBand := bandRows.Has(r)
+            cellBg := inBand ? bandColor : bgColor      ; what lies behind this day
+            bandOpt := inBand ? Format(" Background{:06X}", bandColor) : ""
+            cal_cells.Push([x, y, cw, ch, nKey])
 
             ; Birthdays on this day (a jubilee gets its own circle color)
             people := byDay.Has(m * 100 + d) ? byDay[m * 100 + d] : ""
@@ -319,31 +381,39 @@ cal_Build(year) {
                         isJub := true
                 }
             }
+            hasNote := cal_notes.Has(nKey)
+            hasMark := hasBd || hasNote
 
             if isToday {
                 ; Today: filled with the color of its month header.
-                ; With a birthday the number is drawn over the circle below instead
+                ; With a birthday or a note the number is drawn over the picture below instead
                 cell := g.Add("Text", Format("x{} y{} w{} h{} +0x200 Center Background{:06X} c{:06X}",
-                    x, y, cw, ch, hc, hcText), hasBd ? "" : d)
+                    x, y, cw, ch, hc, hcText), hasMark ? "" : d)
                 cal_BoldFont(cell, fs, hcText)
-            } else if !hasBd {
-                g.Add("Text", Format("x{} y{} w{} h{} +0x200 Center c{:06X}",
-                    x, y, cw, ch, (c >= 5) ? weekendColor : textColor), d)
+            } else if !hasMark {
+                optsDay := Format("x{} y{} w{} h{} +0x200 Center c{:06X}",
+                    x, y, cw, ch, (c >= 5) ? weekendColor : textColor)
+                g.Add("Text", optsDay bandOpt, d)
             }
 
-            if hasBd {
-                ; The circle is a tiny picture: a ring on the normal background, or a filled
-                ; circle on the "today" square. The number is a transparent Text above it
-                mark := isJub ? jubColor : bdColor
-                path := cal_CircleBmp(ch, ringT, mark, isToday ? hc : bgColor, isToday)
+            if hasMark {
+                ; The marks are a tiny picture: a ring (birthday) and / or a square (note) on the
+                ; normal background, or a filled circle on the "today" square. The number is a
+                ; transparent Text above it
+                ring := hasBd ? (isJub ? jubColor : bdColor) : -1
+                sqr := hasNote ? (isToday ? hcText : noteColor) : -1
+                path := cal_MarkBmp(ch, ringT, sqT, isToday ? hc : cellBg, ring, isToday && hasBd, sqr)
                 g.Add("Picture", Format("x{} y{} w{} h{}", x + (cw - ch) // 2, y, ch, ch), path)
                 try FileDelete(path)            ; the picture is already loaded
-                numColor := isToday ? cal_TextOn(mark) : (c >= 5) ? weekendColor : textColor
+                numColor := isToday ? (hasBd ? cal_TextOn(ring) : hcText) : (c >= 5) ? weekendColor : textColor
                 num := g.Add("Text", Format("x{} y{} w{} h{} +0x200 Center BackgroundTrans c{:06X}",
                     x, y, cw, ch, numColor), d)
                 if isToday
                     cal_BoldFont(num, fs, numColor)
-                cal_hot.Push(Map("x", x, "y", y, "w", cw, "h", ch, "tip", cal_TipText(people, year)))
+                tip := hasBd ? cal_TipText(people, year) : ""
+                if hasNote
+                    tip .= (tip != "" ? "`n`n" : "") cal_notes[nKey]
+                cal_hot.Push(Map("x", x, "y", y, "w", cw, "h", ch, "tip", tip))
             }
         }
 
@@ -356,8 +426,11 @@ cal_Build(year) {
                 dd := Min(Max(r * 7 + 3 - offset + 1, 1), nDays)       ; column 3 = Thursday
                 ymd := Format("{:04}{:02}{:02}", year, m, dd)
                 weekNo := Integer(SubStr(FormatTime(ymd, "YWeek"), 5))
-                g.Add("Text", Format("x{} y{} w{} h{} +0x200 Center c{:06X}",
-                    x0, y0 + hh + ch + r * ch, wk, ch, dimColor), weekNo)
+                optsWk := Format("x{} y{} w{} h{} +0x200 Center c{:06X}",
+                    x0, y0 + hh + ch + r * ch, wk, ch, dimColor)
+                if bandRows.Has(r)
+                    optsWk .= Format(" Background{:06X}", bandColor)
+                g.Add("Text", optsWk, weekNo)
             }
         }
     }
@@ -427,49 +500,27 @@ cal_Next(*) {
     cal_Go(1)
 }
 
-; Re-reads the data file and redraws the current year
+; Re-reads Calendar.ini (data and settings) and redraws the current year
 cal_Refresh(*) {
-    cal_LoadPeople()
+    cal_LoadIni()
+    cal_LoadLocale()
     cal_Build(cal_year)
 }
 
-; Opens the data file in Notepad; if it does not exist, offers to create a sample
+; Opens Calendar.ini in Notepad (it is created first if it has disappeared)
 cal_Edit(*) {
-    path := Trim(cal_csvPath)
-    if (path = "")
-        return
-    if !FileExist(path) {
-        if (MsgBox(cal_T("createAsk") "`n`n" path, cal_T("title"), "YesNo Iconi") != "Yes")
-            return
-        if cal_CreateSample(path)
-            cal_Refresh()
-        else
-            MsgBox(cal_T("createFail") "`n`n" path, cal_T("title"), "Iconx")
+    if !cal_EnsureIni() {
+        MsgBox(cal_T("createFail") "`n`n" cal_iniPath, cal_T("title"), "Iconx")
         return
     }
-    Run('notepad.exe "' path '"')
-}
-
-; Writes a small sample data file (UTF-8 with BOM); returns true on success
-cal_CreateSample(path) {
-    text := "Full name;Birth date`r`n"
-    text .= "Сара Коннор;13.11.1965`r`n"
-    text .= "Кайл Риз;12.05.2003`r`n"
-    text .= "Джон Коннор;28.02.1985`r`n"
-    try {
-        f := FileOpen(path, "w", "UTF-8")
-        f.Write(text)
-        f.Close()
-        return true
-    } catch {
-        return false
-    }
+    Run('notepad.exe "' cal_iniPath '"')
 }
 
 ; Grays / colors the headers of past months and redraws
 cal_TogglePast(*) {
     global cal_dimPast
     cal_dimPast := !cal_dimPast
+    cal_SaveSetting("dimPast", cal_dimPast)
     cal_Build(cal_year)
 }
 
@@ -477,6 +528,7 @@ cal_TogglePast(*) {
 cal_ShowMenu(ctrl, *) {
     lblDark := cal_T("darkTheme")
     lblWeeks := cal_T("weekNumbers")
+    lblCurWeek := cal_T("curWeek")
     lblPast := cal_MenuLabel("dimPast", cal_pastKey)
     lblCols := "4x3"                    ; checked = 4 columns x 3 rows, unchecked = 3 columns x 4 rows
 
@@ -485,6 +537,7 @@ cal_ShowMenu(ctrl, *) {
     mn.Add()
     mn.Add(lblDark, cal_ToggleDark)
     mn.Add(lblWeeks, cal_ToggleWeeks)
+    mn.Add(lblCurWeek, cal_ToggleCurWeek)
     mn.Add(lblPast, cal_TogglePast)
     mn.Add(lblCols, cal_ToggleCols)
 
@@ -506,6 +559,8 @@ cal_ShowMenu(ctrl, *) {
         mn.Check(lblDark)
     if cal_weekNumbers
         mn.Check(lblWeeks)
+    if cal_curWeek
+        mn.Check(lblCurWeek)
     if cal_dimPast
         mn.Check(lblPast)
     if (cal_cols != 3)
@@ -536,17 +591,19 @@ cal_KeyName(k) {
     return out (StrLen(k) = 1 ? StrUpper(k) : k)
 }
 
-; Switches between the dark and the light theme (overrides "system" from now on)
+; Switches between the dark and the light theme (an explicit choice, kept in the ini file)
 cal_ToggleDark(*) {
     global cal_theme
     cal_theme := cal_dark ? "light" : "dark"
+    cal_SaveSetting("theme", cal_theme)
     cal_Build(cal_year)
 }
 
-; Switches the language (for this session, overrides cal_lang) and redraws
+; Switches the language (an explicit choice, kept in the ini file) and redraws
 cal_SetLang(code, *) {
     global cal_lang
     cal_lang := code
+    cal_SaveSetting("lang", code)
     cal_LoadLocale()
     cal_Build(cal_year)
 }
@@ -555,6 +612,7 @@ cal_SetLang(code, *) {
 cal_ToggleCols(*) {
     global cal_cols
     cal_cols := (cal_cols = 3) ? 4 : 3
+    cal_SaveSetting("layout", (cal_cols = 3) ? "3x4" : "4x3")
     cal_Build(cal_year)
 }
 
@@ -677,6 +735,15 @@ cal_SavePng(path) {
 cal_ToggleWeeks(*) {
     global cal_weekNumbers
     cal_weekNumbers := !cal_weekNumbers
+    cal_SaveSetting("weekNumbers", cal_weekNumbers)
+    cal_Build(cal_year)
+}
+
+; Shows / hides the pale band of the current week
+cal_ToggleCurWeek(*) {
+    global cal_curWeek
+    cal_curWeek := !cal_curWeek
+    cal_SaveSetting("curWeek", cal_curWeek)
     cal_Build(cal_year)
 }
 
@@ -714,49 +781,335 @@ cal_BindKeys() {
 }
 
 cal_WindowActive(*) {
-    return IsObject(cal_gui) && WinActive("ahk_id " cal_gui.Hwnd)
+    return IsObject(cal_gui) && !IsObject(cal_noteDlg) && WinActive("ahk_id " cal_gui.Hwnd)
 }
 
 ; True while the mouse pointer is over the Calendar window
 cal_MouseInWindow(*) {
-    if !IsObject(cal_gui)
+    if !IsObject(cal_gui) || IsObject(cal_noteDlg)
         return false
     MouseGetPos(, , &hwnd)
     return hwnd = cal_gui.Hwnd
 }
 
-; ---------------------------- Birthdays ---------------------------
+; ------------------------------ Ini file --------------------------
 
-; Reads the data file into cal_people (a missing or unreadable file = no birthdays)
-cal_LoadPeople() {
-    global cal_people
-    cal_people := []
-    path := Trim(cal_csvPath)
-    if (path = "" || !FileExist(path))
-        return
+; Creates Calendar.ini with a sample if it does not exist; returns true if the file exists afterwards
+cal_EnsureIni() {
+    if FileExist(cal_iniPath)
+        return true
+    text := "; Calendar data and settings (UTF-8). Lines starting with `; are comments.`r`n"
+    text .= "; Dates: DD.MM.YYYY (YYYY-MM-DD also works).`r`n`r`n"
+    text .= "[birthdays]`r`n"
+    text .= "; DD.MM.YYYY=Full name`r`n"
+    text .= "13.11.1965=Сара Коннор`r`n"
+    text .= "12.05.2003=Кайл Риз`r`n"
+    text .= "28.02.1985=Джон Коннор`r`n`r`n"
+    text .= "[notes]`r`n"
+    text .= "; DD.MM.YYYY=text (a line break is written as \n, a backslash as \\)`r`n"
+    text .= "; Double-click a day in the calendar to add or edit a note.`r`n`r`n"
+    text .= "[settings]`r`n"
+    text .= "; Written by the View menu: dimPast, layout (4x3 / 3x4), weekNumbers, curWeek, lang (en/ru/uk), theme (dark/light)`r`n"
     try {
-        text := FileRead(path, "UTF-8")     ; BOM is stripped automatically
+        f := FileOpen(cal_iniPath, "w", "UTF-8")
+        f.Write(text)
+        f.Close()
+        return true
     } catch {
-        return
-    }
-
-    for line in StrSplit(text, "`n", "`r") {
-        line := Trim(line)
-        if (line = "")
-            continue
-
-        ; Auto-detect delimiter: ; , or tab
-        delim := InStr(line, ";") ? ";" : InStr(line, "`t") ? "`t" : ","
-        f := StrSplit(line, delim)
-        if (f.Length < 2)
-            continue
-
-        d := cal_ParseDate(Trim(f[2], '" `t'))
-        if !d                               ; header row or bad date - skip
-            continue
-        cal_people.Push(Map("name", Trim(f[1], '" `t'), "y", d["y"], "m", d["m"], "d", d["d"]))
+        return false
     }
 }
+
+; Lines of the ini file (empty array if it cannot be read)
+cal_IniLines() {
+    try {
+        text := FileRead(cal_iniPath, "UTF-8")      ; BOM is stripped automatically
+    } catch {
+        return []
+    }
+    return StrSplit(text, "`n", "`r")
+}
+
+; Writes the lines back (UTF-8 with BOM); returns true on success
+cal_IniWrite(lines) {
+    while (lines.Length && Trim(lines[lines.Length]) = "")
+        lines.Pop()
+    text := ""
+    for ln in lines
+        text .= ln "`r`n"
+    try {
+        f := FileOpen(cal_iniPath, "w", "UTF-8")
+        f.Write(text)
+        f.Close()
+        return true
+    } catch {
+        return false
+    }
+}
+
+; Changes ONE line of a section and leaves everything else (comments, order, other lines) as it is.
+; isMatch(key) tells which line is meant. newLine "" deletes the line; if no line matches,
+; the new one is added at the end of the section (the section is created if needed).
+; Returns true on success
+cal_IniPut(section, isMatch, newLine) {
+    lines := cal_IniLines()
+    secStart := 0, lastContent := 0, hit := 0
+    inSec := false
+    for i, ln in lines {
+        t := Trim(ln)
+        if RegExMatch(t, "^\[(.*)\]$", &mt) {
+            if inSec
+                break                           ; the next section begins
+            if (StrLower(Trim(mt[1])) = section) {
+                inSec := true
+                secStart := i
+            }
+            continue
+        }
+        if (!inSec || t = "")
+            continue
+        lastContent := i
+        if (!hit && SubStr(t, 1, 1) != ";") {
+            p := InStr(t, "=")
+            if (p && isMatch(Trim(SubStr(t, 1, p - 1))))
+                hit := i
+        }
+    }
+
+    if hit {
+        if (newLine = "")
+            lines.RemoveAt(hit)
+        else
+            lines[hit] := newLine
+    } else if (newLine = "") {
+        return true                             ; nothing to delete
+    } else if secStart {
+        lines.InsertAt((lastContent ? lastContent : secStart) + 1, newLine)
+    } else {
+        if (lines.Length && Trim(lines[lines.Length]) != "")
+            lines.Push("")
+        lines.Push("[" section "]")
+        lines.Push(newLine)
+    }
+    return cal_IniWrite(lines)
+}
+
+; Saves one value into [settings]
+cal_SaveSetting(key, value) {
+    return cal_IniPut("settings", (k) => (k = key), key "=" value)
+}
+
+; True if the ini key k is the date y-m-d (in any supported notation)
+cal_SameDate(k, y, m, d) {
+    dt := cal_ParseDate(k)
+    return dt && dt["y"] = y && dt["m"] = m && dt["d"] = d
+}
+
+; Line breaks <-> \n and backslashes <-> \\ (a note is one line in the file)
+cal_Escape(s) {
+    s := StrReplace(s, "\", "\\")
+    s := StrReplace(s, "`r`n", "`n")
+    s := StrReplace(s, "`r", "`n")
+    return StrReplace(s, "`n", "\n")
+}
+
+cal_Unescape(s) {
+    out := ""
+    i := 1
+    n := StrLen(s)
+    while (i <= n) {
+        ch := SubStr(s, i, 1)
+        if (ch = "\" && i < n) {
+            nx := SubStr(s, i + 1, 1)
+            if (nx = "n") {
+                out .= "`n"
+                i += 2
+                continue
+            }
+            if (nx = "\") {
+                out .= "\"
+                i += 2
+                continue
+            }
+        }
+        out .= ch
+        i++
+    }
+    return out
+}
+
+; Reads the whole ini file: birthdays, notes and settings (a missing file is created first)
+cal_LoadIni() {
+    global cal_people, cal_notes
+    cal_people := []
+    cal_notes := Map()
+    cal_EnsureIni()
+
+    sec := ""
+    for ln in cal_IniLines() {
+        t := Trim(ln)
+        if (t = "" || SubStr(t, 1, 1) = ";")
+            continue
+        if RegExMatch(t, "^\[(.*)\]$", &mt) {
+            sec := StrLower(Trim(mt[1]))
+            continue
+        }
+        p := InStr(t, "=")
+        if !p
+            continue
+        k := Trim(SubStr(t, 1, p - 1))
+        v := Trim(SubStr(t, p + 1))
+        if (sec = "birthdays") {
+            dt := cal_ParseDate(k)
+            if (dt && v != "")
+                cal_people.Push(Map("name", v, "y", dt["y"], "m", dt["m"], "d", dt["d"]))
+        } else if (sec = "notes") {
+            dt := cal_ParseDate(k)
+            if (dt && v != "")
+                cal_notes[dt["y"] * 10000 + dt["m"] * 100 + dt["d"]] := cal_Unescape(v)
+        } else if (sec = "settings") {
+            cal_ApplySetting(k, v)
+        }
+    }
+}
+
+; Applies one value of [settings] (unknown names and bad values are ignored)
+cal_ApplySetting(k, v) {
+    global cal_dimPast, cal_cols, cal_weekNumbers, cal_curWeek, cal_lang, cal_theme
+    k := StrLower(k)
+    v := StrLower(v)
+    isOn := (v = "1" || v = "true" || v = "yes")
+    if (k = "dimpast") {
+        cal_dimPast := isOn
+    } else if (k = "layout") {
+        cal_cols := (v = "3x4") ? 3 : 4
+    } else if (k = "weeknumbers") {
+        cal_weekNumbers := isOn
+    } else if (k = "curweek") {
+        cal_curWeek := isOn
+    } else if (k = "lang") {
+        if (v = "ua")
+            v := "uk"
+        if (v = "en" || v = "ru" || v = "uk")
+            cal_lang := v
+    } else if (k = "theme") {
+        if (v = "dark" || v = "light")
+            cal_theme := v
+    }
+}
+
+; ------------------------------ Notes -----------------------------
+
+; Mouse click on the window: a double click on a day opens the note of that day.
+; The day cells let the mouse through, so the click arrives at the window itself and the day
+; is found by the coordinates. Works with or without WM_LBUTTONDBLCLK (class style)
+cal_OnClick(wParam, lParam, msg, hwnd) {
+    global cal_lastClickKey, cal_lastClickTick
+    if (!IsObject(cal_gui) || hwnd != cal_gui.Hwnd || IsObject(cal_noteDlg))
+        return
+    cx := lParam & 0xFFFF
+    cy := (lParam >> 16) & 0xFFFF
+    key := 0
+    for cell in cal_cells {
+        if (cx >= cell[1] && cx < cell[1] + cell[3] && cy >= cell[2] && cy < cell[2] + cell[4]) {
+            key := cell[5]
+            break
+        }
+    }
+    if !key {
+        cal_lastClickKey := 0
+        return
+    }
+    isDouble := (msg = 0x203)
+        || (key = cal_lastClickKey && A_TickCount - cal_lastClickTick <= DllCall("user32\GetDoubleClickTime"))
+    if isDouble {
+        cal_lastClickKey := 0
+        SetTimer(cal_EditNote.Bind(key), -1)    ; leave the message handler first
+    } else {
+        cal_lastClickKey := key
+        cal_lastClickTick := A_TickCount
+    }
+}
+
+; Small dialog with the note of a day (key = year * 10000 + month * 100 + day)
+cal_EditNote(key) {
+    global cal_noteDlg
+    if (!IsObject(cal_gui) || IsObject(cal_noteDlg))
+        return
+    y := key // 10000
+    m := Mod(key // 100, 100)
+    d := Mod(key, 100)
+    old := cal_notes.Has(key) ? cal_notes[key] : ""
+
+    if cal_dark {
+        bg := 0x1E1E1E, fg := 0xE6E6E6, editBg := 0x2B2B2B
+    } else {
+        bg := 0xFFFFFF, fg := 0x202020, editBg := 0xFFFFFF
+    }
+    fs := cal_fontSize
+    sc := A_ScreenDPI / 96
+    pad := Round(fs * 1.2 * sc)
+    edW := Round(fs * 36 * sc)
+    edH := Round(fs * 12 * sc)
+    btnW := Round(fs * 8 * sc)
+    btnH := Round(fs * 2.6 * sc)
+
+    dlg := Gui("-DPIScale +Owner" cal_gui.Hwnd " -MinimizeBox -MaximizeBox", cal_LongDate(Format("{:04}{:02}{:02}", y, m, d)))
+    dlg.BackColor := Format("{:06X}", bg)
+    dlg.SetFont("s" fs " c" Format("{:06X}", fg), "Segoe UI")
+    ed := dlg.Add("Edit", Format("x{} y{} w{} h{} Multi WantReturn VScroll Background{:06X} c{:06X}", pad, pad, edW, edH, editBg, fg)
+        , StrReplace(old, "`n", "`r`n"))
+    by := pad + edH + pad
+    btnDel := dlg.Add("Button", Format("x{} y{} w{} h{}", pad, by, btnW, btnH), cal_T("delete"))
+    btnSave := dlg.Add("Button", Format("x{} y{} w{} h{}", pad + edW - btnW, by, btnW, btnH), cal_T("save"))
+    btnDel.OnEvent("Click", cal_NoteSave.Bind(key, ""))      ; no edit control = delete the note
+    btnSave.OnEvent("Click", cal_NoteSave.Bind(key, ed))
+    dlg.OnEvent("Escape", cal_NoteClose)
+    dlg.OnEvent("Close", cal_NoteClose)
+    if cal_dark
+        cal_ApplyDarkMode(dlg, [btnDel, btnSave])
+
+    ToolTip()
+    cal_gui.Opt("+Disabled")                    ; modal: the calendar cannot be rebuilt under the dialog
+    cal_noteDlg := dlg
+    dlg.Show(Format("w{} h{}", edW + 2 * pad, by + btnH + pad))
+}
+
+; Closes the note dialog and gives the calendar back
+cal_NoteClose(*) {
+    global cal_noteDlg
+    dlg := cal_noteDlg
+    cal_noteDlg := ""
+    if IsObject(cal_gui)
+        cal_gui.Opt("-Disabled")
+    if IsObject(dlg)
+        dlg.Destroy()
+    if IsObject(cal_gui)
+        WinActivate("ahk_id " cal_gui.Hwnd)
+}
+
+; "Save" / "Delete" in the note dialog (ed = "" for Delete): writes the ini file; empty text deletes the note
+cal_NoteSave(key, ed, *) {
+    global cal_notes
+    text := IsObject(ed) ? Trim(StrReplace(ed.Value, "`r`n", "`n"), "`n `t") : ""
+    cal_NoteClose()
+
+    y := key // 10000
+    m := Mod(key // 100, 100)
+    d := Mod(key, 100)
+    line := (text = "") ? "" : Format("{:02}.{:02}.{:04}=", d, m, y) cal_Escape(text)
+    if !cal_IniPut("notes", (k) => cal_SameDate(k, y, m, d), line) {
+        MsgBox(cal_T("createFail") "`n`n" cal_iniPath, cal_T("title"), "Iconx")
+        return
+    }
+    if (text = "")
+        cal_notes.Delete(key)
+    else
+        cal_notes[key] := text
+    cal_Build(cal_year)
+}
+
+; ---------------------------- Birthdays ---------------------------
 
 ; Parses DD.MM.YYYY, DD/MM/YYYY or YYYY-MM-DD into a Map(y, m, d); returns 0 on failure
 cal_ParseDate(s) {
@@ -876,13 +1229,15 @@ cal_HoverTick() {
         ToolTip()
 }
 
-; Writes a small 24-bit BMP file with an anti-aliased ring (or a filled circle) of the given
-; diameter d and returns its path. Everything else is filled with bgColor, so no transparency
-; is needed. The pixels are computed here, no GDI/GDI+ calls
-cal_CircleBmp(d, ringT, markColor, bgColor, filled) {
+; Writes a small 24-bit BMP file (d x d pixels) with the marks of a day and returns its path:
+;   ringColor >= 0  an anti-aliased ring (or a filled circle, if filled) - a birthday
+;   sqColor >= 0    an anti-aliased square frame - a note (a ring, if any, is drawn inside it)
+; Everything else is filled with bgColor, so no transparency is needed. The pixels are computed
+; here, no GDI/GDI+ calls
+cal_MarkBmp(d, ringT, sqT, bgColor, ringColor, filled, sqColor) {
     static seq := 0
     seq++
-    path := A_Temp "\cal_circle_" A_TickCount "_" seq ".bmp"
+    path := A_Temp "\cal_mark_" A_TickCount "_" seq ".bmp"
 
     rowBytes := (d * 3 + 3) & ~3                ; every row is padded to 4 bytes
     size := 54 + rowBytes * d
@@ -896,24 +1251,37 @@ cal_CircleBmp(d, ringT, markColor, bgColor, filled) {
     NumPut("UShort", 1, buf, 26)                ; planes
     NumPut("UShort", 24, buf, 28)               ; bits per pixel
 
-    mR := (markColor >> 16) & 0xFF, mG := (markColor >> 8) & 0xFF, mB := markColor & 0xFF
     bR := (bgColor >> 16) & 0xFF, bG := (bgColor >> 8) & 0xFF, bB := bgColor & 0xFF
+    rR := (ringColor >> 16) & 0xFF, rG := (ringColor >> 8) & 0xFF, rB := ringColor & 0xFF
+    sR := (sqColor >> 16) & 0xFF, sG := (sqColor >> 8) & 0xFF, sB := sqColor & 0xFF
     r := d / 2
-    rOut := r - 0.5                             ; outer edge of the circle
-    rIn := rOut - ringT                         ; inner edge of the ring
+    rOut := r - 0.5                             ; outer edge of the square / circle
+    cOut := (sqColor >= 0) ? rOut - sqT - 1 : rOut      ; with a square the circle is a bit smaller
+    cIn := cOut - ringT                         ; inner edge of the ring
     loop d {
         py := A_Index - 1                       ; pixel row from the top
         rowOff := 54 + (d - 1 - py) * rowBytes
         loop d {
             px := A_Index - 1
-            dist := Sqrt((px + 0.5 - r) ** 2 + (py + 0.5 - r) ** 2)
-            a := Min(Max(rOut - dist + 0.5, 0), 1)              ; coverage of the outer edge
-            if !filled
-                a *= Min(Max(dist - rIn + 0.5, 0), 1)           ; and of the inner edge
+            dx := px + 0.5 - r
+            dy := py + 0.5 - r
+            cR := bR, cG := bG, cB := bB
+            if (sqColor >= 0) {
+                cheb := Max(Abs(dx), Abs(dy))
+                a := Min(Max(rOut - cheb + 0.5, 0), 1) * Min(Max(cheb - (rOut - sqT) + 0.5, 0), 1)
+                cR += (sR - cR) * a, cG += (sG - cG) * a, cB += (sB - cB) * a
+            }
+            if (ringColor >= 0) {
+                dist := Sqrt(dx * dx + dy * dy)
+                a := Min(Max(cOut - dist + 0.5, 0), 1)          ; coverage of the outer edge
+                if !filled
+                    a *= Min(Max(dist - cIn + 0.5, 0), 1)       ; and of the inner edge
+                cR += (rR - cR) * a, cG += (rG - cG) * a, cB += (rB - cB) * a
+            }
             off := rowOff + px * 3
-            NumPut("UChar", Round(bB + (mB - bB) * a), buf, off)        ; BMP stores B, G, R
-            NumPut("UChar", Round(bG + (mG - bG) * a), buf, off + 1)
-            NumPut("UChar", Round(bR + (mR - bR) * a), buf, off + 2)
+            NumPut("UChar", Round(cB), buf, off)                ; BMP stores B, G, R
+            NumPut("UChar", Round(cG), buf, off + 1)
+            NumPut("UChar", Round(cR), buf, off + 2)
         }
     }
     f := FileOpen(path, "w")
