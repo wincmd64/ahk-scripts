@@ -62,8 +62,11 @@ CreateWindow()
 OnExit(Cleanup)
 TcApply()                               ; first Tick, chime and debug timers according to the settings
 A_TrayMenu.Insert("1&", "Clock", TcShowSettings)        ; own item on top of the tray menu
-if VerCompare(A_OSVersion, "10.0.22000") >= 0       ; Windows 11 only, other systems get the item without an icon
+if VerCompare(A_OSVersion, "10.0.22000") >= 0 {    ; Windows 11 and newer
     try A_TrayMenu.SetIcon("Clock", "shell32.dll", 250)
+} else {                                ; Windows 10: a clock icon of its own
+    try A_TrayMenu.SetIcon("Clock", "shell32.dll", 266)
+}
 ; Keeping the clock above the taskbar: the taskbar is topmost too and rises above the clock when it is
 ; clicked or the Start menu opens. Out-of-context WinEvent hooks only notify us (nothing is injected into
 ; Explorer, Explorer never waits for us), so the clock is raised right after the event.
@@ -704,7 +707,8 @@ TcShowSettings(*) {
     }
     Browse(*) {
         g.Opt("+OwnDialogs")
-        f := FileSelect(1, tcCfg["ChimeFile"], "Choose the chime sound", "Sound (*.wav; *.mp3)")
+        SplitPath(tcCfg["ChimeFile"], , &dir)       ; open in the folder of the current file, with an empty name field
+        f := FileSelect(1, DirExist(dir) ? dir : "", "Choose the chime sound", "Sound (*.wav; *.mp3)")
         if f = ""
             return
         tcCfg["ChimeFile"] := f
@@ -851,9 +855,9 @@ TcShowSettings(*) {
     SetChimeEnabled()
     Check("xm y+8 w320", "Write debug log", "Debug")
 
-    g.AddButton("xm y+18 w90 Default", "OK").OnEvent("Click", Save)
+    g.AddButton("xm y+18 w90", "Reset").OnEvent("Click", Reset)             ; Reset on the left, OK / Cancel on the right
+    g.AddButton("xm+152 yp w90 Default", "OK").OnEvent("Click", Save)
     g.AddButton("x+8 yp w90", "Cancel").OnEvent("Click", Cancel)
-    g.AddButton("x+8 yp w90", "Reset").OnEvent("Click", Reset)
     g.OnEvent("Close", Cancel)
     g.OnEvent("Escape", Cancel)
     g.Show()
