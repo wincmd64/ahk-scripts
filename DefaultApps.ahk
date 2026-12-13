@@ -11,6 +11,7 @@
 
 #Requires AutoHotkey v2.0
 #SingleInstance Off
+#NoTrayIcon
 
 FTA_URL      := "https://setuserfta.com/SetUserFTA.zip"
 CLR_RED_BK   := 0xD8D8FF     ; BGR
