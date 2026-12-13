@@ -1,68 +1,123 @@
 /*
-Enhances PrintScreen functionality
+    Enhances PrintScreen functionality
 
-    PrtScn:       Always launches native Snipping Tool (ignore OS settings)
-    Shift+PrtScn:   Snips and pastes the image into MS Paint
-    Ctrl+PrtScn:  Snips and pastes into a custom user editor (e.g., IrfanView)
-    Alt+PrtScn:   Snips, recognizes the text (built-in Windows OCR) and opens it in Notepad
+    PrtScn:     Always launches native Snipping Tool (ignore OS settings)
+    PrtScn x2:  Snips, then shows a menu next to the cursor:
+                - paste the snip into MS Paint
+                - paste the snip into a custom user editor (e.g., IrfanView)
+                - recognize the text (built-in Windows OCR) and open it in Notepad
+                - upload the snip to imgbb.com and copy the link (needs the API key in %AppData%\imgbb)
+                Menu items for programs that are not found are not shown.
 */
 
 #Requires AutoHotkey v2.0
 #SingleInstance Force
 
-; USER EDITOR PATH:
+; USER EDITOR (exe name if it is in PATH, or full path):
 global UserEditorPath := "i_view64.exe"
+
+; Max time between the first and the second press of PrtScn, in milliseconds.
+; A single tap is recognized as soon as this time (counted from the first press) has passed.
+global DoubleTapTime := 200
 
 ; OCR: the snip is enlarged this many times before recognition (small text is read better).
 ; 1 = no enlarging.
 global OcrScale := 2
 
+; imgbb API key file (first line is the key), the same file as in uploader_Q.bat
+global ImgbbKeyFile := A_AppData "\imgbb"
+
 ; Overlays:
 GroupAdd "SnipOverlay", "ahk_exe ScreenClippingHost.exe" ; Windows 10
 GroupAdd "SnipOverlay", "ahk_exe SnippingTool.exe"       ; Windows 11
 
-$PrintScreen::Run "ms-screenclip:"
-+PrintScreen::SnipAndPaste("mspaint.exe")
-^PrintScreen::SnipAndPaste(UserEditorPath)
-!PrintScreen::SnipAndPaste("powershell.exe", OcrArgs(), "Working...")
+; The menu object must stay alive until the chosen item's callback has run, so it is global
+global SnipMenu := ""
+
+$PrintScreen:: {
+    t0 := A_TickCount
+    KeyWait "PrintScreen"                               ; wait for release (this also ignores key auto-repeat)
+    left := DoubleTapTime - (A_TickCount - t0)          ; time left for the second press
+    if left > 0 && KeyWait("PrintScreen", "D T" (left / 1000)) {
+        KeyWait "PrintScreen"
+        SnipAndShowMenu()
+    } else
+        Run "ms-screenclip:"
+}
 
 
-; args - optional command line arguments for the program
-; busy - if set, the program is run as a hidden background job (no Ctrl+V), and this text
-;        is shown in a tooltip until it finishes
-SnipAndPaste(exePath, args := "", busy := "") {
-    ; Sanity-check full paths
-    if InStr(exePath, "\") && !FileExist(exePath) {
-        ToolTip "User editor path not found"
-        SetTimer(() => ToolTip(), -2000)
-        return
+; Builds the menu from the programs that actually exist
+BuildSnipMenu() {
+    global UserEditorPath, ImgbbKeyFile
+    m := Menu()
+    AddPasteItem(m, "&Paint", "mspaint.exe")
+    AddPasteItem(m, "", UserEditorPath)                 ; label = exe file name
+
+    m.Add("&Text (OCR) in Notepad", (*) => OcrToNotepad())
+    notepad := FindExe("notepad.exe")
+    if notepad
+        try m.SetIcon("&Text (OCR) in Notepad", notepad, 1)
+
+    if FileExist(ImgbbKeyFile) {
+        m.Add()
+        m.Add("&Upload to imgbb.com", (*) => ImgbbUpload())
+        try m.SetIcon("&Upload to imgbb.com", A_WinDir "\System32\shell32.dll", 131)   ; same icon as in uploader_Q.bat (shell32.dll,130)
     }
+    return m
+}
 
+; Adds "paste into <exe>" item with the exe icon; does nothing if the exe is not found
+AddPasteItem(m, label, exe) {
+    path := FindExe(exe)
+    if !path
+        return
+    if label = "" {
+        name := ""
+        SplitPath path, &name
+        label := "&" name
+    }
+    m.Add(label, (*) => PasteInto(path))
+    try m.SetIcon(label, path, 1)
+}
+
+; Full path of an exe: as is if it has a path, otherwise searched in PATH. Empty string if not found.
+FindExe(exe) {
+    if InStr(exe, "\")
+        return FileExist(exe) ? exe : ""
+    buf := Buffer(520, 0)                               ; MAX_PATH wide chars
+    StrPut(exe, buf, 259, "UTF-16")
+    return DllCall("shlwapi\PathFindOnPathW", "Ptr", buf, "Ptr", 0) ? StrGet(buf, "UTF-16") : ""
+}
+
+; Runs the snip overlay and waits for a new image in the clipboard.
+; Returns false if the overlay never appeared or the snip was cancelled.
+Snip() {
     overlay := "ahk_group SnipOverlay"
     seq := DllCall("GetClipboardSequenceNumber") ; Clipboard "version" - lets us detect a new image without touching the clipboard
 
     Run "ms-screenclip:"
     if !WinWaitActive(overlay, , 5)
-        return                  ; overlay never appeared
-    WinWaitNotActive(overlay)   ; wait until user finishes or cancels (Esc)
+        return false                ; overlay never appeared
+    WinWaitNotActive(overlay)       ; wait until user finishes or cancels (Esc)
 
     Loop 20 {
         if DllCall("GetClipboardSequenceNumber") != seq
-            break
+            return true
         Sleep 50
     }
-    if DllCall("GetClipboardSequenceNumber") = seq
-        return                  ; cancelled, clipboard untouched
+    return false                    ; cancelled, clipboard untouched
+}
 
-    cmd := exePath (args ? " " args : "")
-    if busy {
-        ToolTip busy
-        RunWait cmd, , "Hide"
-        ToolTip
+SnipAndShowMenu() {
+    global SnipMenu
+    if !Snip()
         return
-    }
+    SnipMenu := BuildSnipMenu()
+    SnipMenu.Show()                 ; at the mouse cursor
+}
 
-    Run cmd
+PasteInto(exePath) {
+    Run exePath
     exeName := ""
     SplitPath exePath, &exeName
 
@@ -74,10 +129,19 @@ SnipAndPaste(exePath, args := "", busy := "") {
     }
 }
 
-; Returns powershell.exe arguments that run the OCR script.
+; Writes a PowerShell script to Temp (once) and returns the command line that runs it.
 ; The built-in OCR (Windows.Media.Ocr) is a WinRT API, so PowerShell is the simplest way to reach it.
-; The script: clipboard image -> (enlarge) -> temp PNG -> OCR -> temp TXT -> Notepad.
-OcrArgs() {
+; The file name includes the script length, so an edited script is never run from a stale file.
+PsCommand(name, script, extraArgs := "") {
+    ps1 := A_Temp "\PrtScnExt_" name "_" StrLen(script) ".ps1"
+    if !FileExist(ps1)
+        FileAppend script, ps1, "UTF-8"
+    return 'powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "' ps1 '"' (extraArgs ? " " extraArgs : "")
+}
+
+; clipboard image -> (enlarge) -> temp PNG -> OCR -> temp TXT -> Notepad
+OcrToNotepad() {
+    global OcrScale
     static script := "
     (
 param([double]$Scale = 2)
@@ -139,10 +203,48 @@ try {
 }
     )"
 
-    ; The file name includes the script length, so an edited script is never run from a stale file
-    global OcrScale
-    ps1 := A_Temp "\PrtScnExt_ocr_" StrLen(script) ".ps1"
-    if !FileExist(ps1)
-        FileAppend script, ps1, "UTF-8"
-    return '-NoProfile -ExecutionPolicy Bypass -STA -File "' ps1 '" -Scale ' OcrScale
+    ToolTip "Working..."
+    RunWait PsCommand("ocr", script, "-Scale " OcrScale), , "Hide"
+    ToolTip
+}
+
+; clipboard image -> temp PNG -> imgbb.com (curl) -> link to the clipboard
+ImgbbUpload() {
+    static script := "
+    (
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+try {
+    $keyFile = Join-Path $env:APPDATA 'imgbb'
+    $key = (Get-Content -LiteralPath $keyFile -TotalCount 1)
+    if ($key) { $key = $key.Trim() }
+    if (-not $key) { throw 'imgbb API key file is empty' }
+
+    $img = [Windows.Forms.Clipboard]::GetImage()
+    if (-not $img) { throw 'No image in clipboard' }
+    $png = Join-Path $env:TEMP 'imgbb_snip.png'
+    $img.Save($png, [Drawing.Imaging.ImageFormat]::Png)
+    $img.Dispose()
+
+    $json = & curl.exe -s -F ('image=@' + $png) ('https://api.imgbb.com/1/upload?key=' + $key)
+    $code = $LASTEXITCODE
+    Remove-Item $png -ErrorAction SilentlyContinue
+    if ($code -ne 0 -or -not $json) { throw ('curl failed, exit code ' + $code) }
+
+    $r = ($json -join '') | ConvertFrom-Json
+    if (-not $r.data.url) { throw ('Upload failed: ' + ($json -join '')) }
+    Set-Clipboard -Value $r.data.url
+} catch {
+    [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'PrtScnExt imgbb') | Out-Null
+    exit 1
+}
+    )"
+
+    ToolTip "Uploading..."
+    RunWait PsCommand("imgbb", script), , "Hide"
+    if RegExMatch(A_Clipboard, "^https?://\S+$") {      ; on success the link is in the clipboard
+        ToolTip "Link copied: " A_Clipboard
+        SetTimer(() => ToolTip(), -3000)
+    } else
+        ToolTip
 }
