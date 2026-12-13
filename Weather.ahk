@@ -391,10 +391,6 @@ WxUnscale(n) => Round(n * 96 / A_ScreenDPI)
 
 WxAddIcon(g, opts, code, size, desc := "") {
     ic := WxIcon(code, desc)
-    ; the snowflake glyph sits low in its line box: lift it in the big icon (same size)
-    if (ic[1] = "❄" && size >= 30) {
-        opts := RegExReplace(opts, "\by(\d+)", "y" . (RegExMatch(opts, "\by(\d+)", &m) ? m[1] - 12 : 0), , 1)
-    }
     WxFont(g, "s" size " c" ic[2], "Segoe UI Symbol")
     return g.AddText(opts " Center", ic[1])
 }
@@ -647,7 +643,7 @@ WxBuild(data, pos := "") {
 
     ; --- current conditions ---
     tx := 160                                           ; left edge of the text column next to the big icon
-    nowIcon := WxAddIcon(g, "xm y16 w130 h110 0x200 0x100", cc["weatherCode"], 72, cc["weatherDesc"][1]["value"])
+    nowIcon := WxAddIcon(g, "xm y4 w130 h110 0x200 0x100", cc["weatherCode"], 72, cc["weatherDesc"][1]["value"])
     WxTip.Add(nowIcon, WxExtraTip(cc, t, WxAstro(j["weather"][1])))
     ; big temperature; description and "feels like" next to it, in two lines
     WxFont(g, "s36 c" p.text)
