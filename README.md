@@ -41,6 +41,14 @@
 </details>
 
 <details>
+  <summary>DefaultApps.ahk</summary>
+
+GUI для быстрого назначения ассоциаций файлов из [CSV](https://github.com/wincmd64/ahk-scripts/blob/main/DefaultApps.csv) через [SetUserFTA](https://setuserfta.com), без прав администратора.
+***
+
+</details>
+
+<details>
   <summary>FwTest.ahk</summary>
 
 Тестер исходящих соединений: проверяет, блокирует ли фаервол трафик самой программы.
