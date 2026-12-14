@@ -4,9 +4,6 @@
     Shows <ScriptName>.csv (or a csv passed as the first argument) as a table
     grouped by application and applies per-user file associations via
     SetUserFTA.exe. No admin rights required.
-    
-    TIP: how to reset to defaults.
-    Open Settings -> Apps -> Default apps -> Click 'Reset' at the bottom
 */
 
 #Requires AutoHotkey v2.0
@@ -51,7 +48,9 @@ FileMenu := Menu()
 FileMenu.Add("&Open...`tCtrl+O", OpenOtherCsv)
 FileMenu.Add("&Edit CSV", OpenCsv)
 FileMenu.Add("&Refresh`tF5", (*) => LoadCsv())
+FileMenu.Add()
 FileMenu.Add("&Backup...", BackupCurrent)
+FileMenu.Add("Open &Default apps", (*) => Run("ms-settings:defaultapps"))
 FileMenu.Add()
 FileMenu.Add("E&xit", (*) => ExitApp())
 
