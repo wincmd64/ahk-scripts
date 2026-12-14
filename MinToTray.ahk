@@ -5,16 +5,16 @@ CoordMode "Mouse", "Screen"
 ; Right-click on a window's Minimize button hides the window.
 ; Win+Alt+Down hides the active window, Win+Alt+Up restores the last hidden one.
 ; Hidden windows are listed in the "Restore" submenu of the tray menu.
-; All hidden windows are restored when the script exits, except on Reload:
-; then they stay hidden and the new instance picks them up again.
+; The list of hidden windows is saved to a state file after every change, so the
+; windows stay hidden and are picked up again on the next start, even if the
+; script is killed.
 
 mtt_hidden := Map()    ; menu item name -> HWND
 mtt_stack := []        ; hide order (for the Win+Alt+Up hotkey)
 mtt_swallow := false   ; swallow the right button release
 mtt_menu := Menu()     ; the "Restore" submenu with the hidden windows
-mtt_stateFile := A_Temp "\MinToTray.state"  ; hidden windows carried over a Reload
+mtt_stateFile := A_Temp "\MinToTray.state"
 
-OnExit(OnScriptExit)
 LoadState()
 SetTimer(CheckHidden, 250)
 
@@ -64,6 +64,7 @@ HideWindow(hwnd)
     if WinActive(hwnd)
         Send "!{Esc}"  ; pass focus to the next window
     WinHide(hwnd)
+    SaveState()
 }
 
 IsOverMinButton()
@@ -130,6 +131,7 @@ Forget(name)
             break
         }
     SyncMenu()
+    SaveState()
 }
 
 ; Show the "Restore" submenu in the tray menu only while something is hidden
@@ -145,21 +147,25 @@ SyncMenu()
     }
 }
 
-OnScriptExit(reason, *)
+WindowClass(hwnd)
 {
-    if reason = "Reload"
-        SaveState()
-    else
-        RestoreAll()
+    buf := Buffer(512)
+    n := DllCall("GetClassNameW", "Ptr", hwnd, "Ptr", buf, "Int", 256)
+    return StrGet(buf, n, "UTF-16")
 }
 
+; State file: one line per window, "HWND<tab>class<tab>menu item name"
 SaveState()
 {
-    if !mtt_stack.Length
+    if !mtt_stack.Length {
+        try FileDelete(mtt_stateFile)
         return
+    }
     text := ""
-    for name in mtt_stack
-        text .= mtt_hidden[name] "`t" name "`n"
+    for name in mtt_stack {
+        hwnd := mtt_hidden[name]
+        text .= hwnd "`t" WindowClass(hwnd) "`t" name "`n"
+    }
     try FileDelete(mtt_stateFile)
     FileAppend(text, mtt_stateFile, "UTF-8")
 }
@@ -169,24 +175,21 @@ LoadState()
     if !FileExist(mtt_stateFile)
         return
     text := FileRead(mtt_stateFile, "UTF-8")
-    FileDelete(mtt_stateFile)
     Loop Parse text, "`n", "`r" {
-        pos := InStr(A_LoopField, "`t")
-        if !pos
+        parts := StrSplit(A_LoopField, "`t", , 3)
+        if parts.Length < 3 || !IsInteger(parts[1])
             continue
-        hwnd := Integer(SubStr(A_LoopField, 1, pos - 1))
-        name := SubStr(A_LoopField, pos + 1)
-        if DllCall("IsWindow", "Ptr", hwnd) && !DllCall("IsWindowVisible", "Ptr", hwnd) {
+        hwnd := Integer(parts[1])
+        name := parts[3]
+        ; The handle must still be a hidden window of the same class
+        ; (handles can be reused after a reboot)
+        if DllCall("IsWindow", "Ptr", hwnd) && !DllCall("IsWindowVisible", "Ptr", hwnd)
+            && WindowClass(hwnd) = parts[2] {
             mtt_hidden[name] := hwnd
             mtt_stack.Push(name)
             mtt_menu.Add(name, RestoreOne)
         }
     }
     SyncMenu()
-}
-
-RestoreAll(*)
-{
-    for name, hwnd in mtt_hidden
-        try WinShow(hwnd)
+    SaveState()  ; drop entries that are gone
 }
