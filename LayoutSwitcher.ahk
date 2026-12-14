@@ -26,6 +26,7 @@ FlashColors := Map(         ; label colors per language: [text, background]; oth
     "uk", ["FFFF00", "0000FF"])
 GrayColors  := ["FFFFFF", "444444"]
 CopilotProbe := 0           ; set by the Layouts window: called when the Copilot key is pressed ("detected")
+CopilotSeen := false        ; the Copilot key was pressed during this session
 
 ; Keys that can be chosen for a language: [AutoHotkey key name, name in the Layouts window]
 TapKeyList  := [["", "(none)"], ["LControl", "Left Ctrl"], ["RControl", "Right Ctrl"],
@@ -94,6 +95,7 @@ AltDown(thisHotkey) {
 
 ; Copilot key -> Right Ctrl
 CopilotDown(*) {
+    global CopilotSeen := true
     if CopilotProbe
         CopilotProbe()
     Send("{Blind}{LShift Up}{LWin Up}{RControl Down}")
@@ -462,7 +464,7 @@ ShowSettings(*) {
     preview := g.Add("Text", "x+8 yp-5 w48 h26 Center +0x200 Border")  ; 0x200 = vertically centered
     btnText := g.Add("Button", "x+10 yp w65", "Text...")
     btnBg := g.Add("Button", "x+4 yp w85", "Background...")
-    btnTest := g.Add("Button", "x+4 yp w55", "Test")
+    btnTest := g.Add("Button", "xs+333 yp w55", "Test")      ; at the right edge of the box
     btnText.OnEvent("Click", (*) => Pick(1))
     btnBg.OnEvent("Click", (*) => Pick(2))
     btnTest.OnEvent("Click", Test)
@@ -495,6 +497,8 @@ ShowSettings(*) {
     lv.Focus()
     SelectLang(lv.GetText(1, 3))
     global CopilotProbe := Detected     ; the Copilot key, if any, reports itself while the window is open
+    if CopilotSeen                      ; already detected earlier in this session
+        Detected()
     EnableFlash()
     EnableCaps()
     g.Show()
@@ -597,6 +601,7 @@ ShowSettings(*) {
 
     ; The Copilot key was pressed while the window is open
     Detected() {
+        global CopilotSeen := true
         lblCopilot.SetFont("cGreen")
         lblCopilot.Text := Chr(0x2713) " detected"
     }
