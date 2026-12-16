@@ -32,8 +32,9 @@ CopilotSeen := false        ; the Copilot key was pressed during this session
 TapKeyList  := [["", "(none)"], ["LControl", "Left Ctrl"], ["RControl", "Right Ctrl"],
                 ["LAlt", "Left Alt"], ["RAlt", "Right Alt (AltGr)"], ["LShift", "Left Shift"], ["RShift", "Right Shift"]]
 
-; this file's name with the .ini extension (works when #Included too: LayoutSwitcher.ahk -> LayoutSwitcher.ini)
-IniFile := RegExReplace(A_LineFile, "\.[^.\\]*$") ".ini"
+; this file's name with the .ini extension (works when #Included too: LayoutSwitcher.ahk -> LayoutSwitcher.ini);
+; compiled: the exe's name (A_LineFile is then a resource name like "*#1", not a path)
+IniFile := RegExReplace(A_IsCompiled ? A_ScriptFullPath : A_LineFile, "\.[^.\\]*$") ".ini"
 LoadSettings()
 
 ; ===================================================
