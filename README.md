@@ -118,7 +118,7 @@
 <details>
   <summary>DefaultApps.ahk</summary>
 
-GUI для быстрого назначения ассоциаций файлов из [CSV](https://github.com/wincmd64/ahk-scripts/blob/main/DefaultApps.csv) через [SetUserFTA](https://setuserfta.com), без прав администратора.
+GUI для назначения ассоциаций файлов одной кнопкой: портативные программы из [CSV](https://github.com/wincmd64/ahk-scripts/blob/main/DefaultApps.csv) и установленные программы из реестра. Работает через [SetUserFTA](https://setuserfta.com), без прав администратора.
 ***
 
 </details>
