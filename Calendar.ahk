@@ -41,9 +41,10 @@ KEYS (while the Calendar window is active)
 
 ; ============================ Settings ============================
 
-; Data and settings file: this file's name with the .ini extension (Calendar.ahk -> Calendar.ini).
-; Values saved there by the View menu ([settings]) override the defaults below
-cal_iniPath := RegExReplace(A_LineFile, "\.[^.\\]*$") ".ini"
+; Data and settings file: the name of this script with the .ini extension (Calendar.ahk -> Calendar.ini),
+; next to it. In a compiled exe A_LineFile is not a real path, so the exe name is used instead
+; (Calendar.exe -> Calendar.ini). Values saved there by the View menu ([settings]) override the defaults below
+cal_iniPath := RegExReplace(A_IsCompiled ? A_ScriptFullPath : A_LineFile, "\.[^.\\]*$") ".ini"
 
 cal_lang := "system"                ; "system" (Windows display language), "en", "ru" or "uk"
 cal_theme := "system"               ; "system" (follow the Windows app theme), "dark" or "light"
