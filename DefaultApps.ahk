@@ -243,6 +243,10 @@ ResolveCsv() {
 }
 
 LoadCsv() {
+    if FileExist(CsvPath)
+        FileMenu.Enable("&Edit CSV")
+    else
+        FileMenu.Disable("&Edit CSV")
     if !FileExist(CsvPath) {
         SplitPath(CsvPath, &fileName)
         CsvView.emptyText := fileName " not found. Use File > Open... (Ctrl+O) to select a csv file."
@@ -409,6 +413,8 @@ LoadSystem() {
             if !exts.Length
                 continue
             exe := ExeFromCommand(RegRead(sub "\shell\open\command", "", ""))
+            if exe = ""                                ; e.g. vlc.exe: no command, but App Paths knows it
+                exe := ExeFromAppPaths(exeName)
             name := AppName(RegRead(sub, "FriendlyAppName", ""), &hint)
             if InStr(name, " (not installed)")
                 continue
@@ -549,6 +555,15 @@ ExeFromCommand(cmd) {
     if p := InStr(cmd, ".exe")
         return SubStr(cmd, 1, p + 3)
     return StrSplit(cmd, " ")[1]
+}
+
+ExeFromAppPaths(exeName) {
+    for root in ["HKCU", "HKLM"] {
+        exe := ExpandEnv(Trim(RegRead(root "\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" exeName, "", ""), " `""))
+        if exe != "" && FileExist(exe)
+            return exe
+    }
+    return ""
 }
 
 ExpandEnv(s) {
@@ -844,8 +859,8 @@ BackupCurrent(*) {
         if r.ext = "" || seen.Has(r.ext)
             continue
         seen[r.ext] := 1
-        cur := RegRead(USERCHOICE "." r.ext "\UserChoice", "ProgId", "")
-        out .= cur != "" ? "." r.ext ", " cur "`r`n" : "# ." r.ext " - not set`r`n"
+        pid := RegRead(USERCHOICE "." r.ext "\UserChoice", "ProgId", "")
+        out .= pid != "" ? "." r.ext ", " pid "`r`n" : "# ." r.ext " - not set`r`n"
     }
     try FileDelete(file)
     FileAppend(out, file, "UTF-8-RAW")
