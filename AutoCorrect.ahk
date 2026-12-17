@@ -15,8 +15,9 @@
     HOW IT WORKS.
       An InputHook watches typed characters and collects letters into a word buffer.
       A non-letter ends the word: it is looked up in the dictionary and, unless
-      excepted, retyped as its replacement. Caret moves, clicks, shortcuts and window
-      changes reset the buffer, so a stale word is never replaced.
+      excepted, retyped as its replacement. Caret moves, clicks, shortcuts, clipboard
+      changes (another script rewriting the text) and window changes reset the buffer,
+      so a stale word is never replaced.
 */
 
 #Requires AutoHotkey v2.0
@@ -357,9 +358,14 @@ AC_PollMouseButtons() {
     global MouseWasDown
     down := GetKeyState("LButton") || GetKeyState("RButton") || GetKeyState("MButton")
     if (down && !MouseWasDown)
-        AC_ResetOnMouse()
+        AC_ResetBuffer()
     MouseWasDown := down
 }
+
+; Other scripts rewrite typed text through the clipboard (copy, convert, paste, e.g. CapsLock
+; conversion), and our hook ignores their Send, so the word buffer would go stale.
+; Our own replacements never touch the clipboard.
+OnClipboardChange((*) => AC_ResetBuffer())
 
 AC_KeyDownOS(vk) {
     return DllCall("GetAsyncKeyState", "int", vk, "short") & 0x8000
@@ -622,7 +628,7 @@ AC_UndoReplacement_Do(original, replacement, layout) {
         SoundPlay(SwitchSoundPath)
 }
 
-AC_ResetOnMouse(*) {
+AC_ResetBuffer(*) {
     global UndoTick, WordBuf
     UndoTick := 0
     WordBuf := ""
