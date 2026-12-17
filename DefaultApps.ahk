@@ -3,12 +3,13 @@
 
     Applies per-user file associations via SetUserFTA.exe. No admin rights required.
 
-    CSV tab     <ScriptName>.csv (or a csv passed as the first argument), grouped by exe.
-                For each line a ProgID "<exe name>_<ext>" is registered in HKCU\Software\Classes.
-    System tab  Installed applications found in the registry: RegisteredApplications,
-                Classes\Applications\*.exe\SupportedTypes and default ProgIDs of HKCR\.ext.
-                Third-party apps first, Microsoft and Store (UWP) apps after them.
-                Click a group header, press Space and Apply to make an app the default.
+    System apps  (default) Installed applications found in the registry: RegisteredApplications,
+                 Classes\Applications\*.exe\SupportedTypes and default ProgIDs of HKCR\.ext.
+                 Third-party apps first, Microsoft and Store (UWP) apps after them.
+                 Click a group header, press Space and Apply to make an app the default.
+    CSV          File > Open CSV (or a csv passed as the first argument): portable apps,
+                 grouped by exe. For each line a ProgID "<exe name>_<ext>" is registered
+                 in HKCU\Software\Classes.
 
     SetUserFTA.exe is looked up in PATH, next to the script and in TEMP;
     "Download" gets it from setuserfta.com into TEMP.
@@ -27,43 +28,50 @@ FTA_URL    := "https://setuserfta.com/SetUserFTA.zip"
 CLR_RED_BK := 0xD8D8FF     ; BGR
 USERCHOICE := "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\"
 UCPD_EXTS  := "pdf"        ; extensions protected by UCPD.sys
+CSV_COLS   := ["Status", "Ext", "Icon file", "#", "Current ProgID"]
+SYS_COLS   := ["Status", "Ext", "ProgID", "Current ProgID"]
+FIT_COL    := 3            ; "Icon file" / "ProgID" takes the free width
 
-FtaPath := ""
-CsvPath := ResolveCsv()
+FtaPath  := ""
+CsvPath  := ""
+LastUndo := []             ; [ext, previous UserChoice ProgID] of the last Apply
+
+; The only view: rows of the system apps ("sys") or of a csv file ("csv")
+; all - every loaded row, rows - rows shown in the ListView (matching the filter)
+V := {kind: "", cols: [], all: [], rows: [], headers: [], collapsed: false
+    , loading: false, gen: 0, bulk: false, emptyText: ""}
 
 ; ---------------------------------------------------------------- GUI
-G := Gui("+Resize +MinSize620x300", CsvPath)
+G := Gui("+Resize +MinSize700x300", "DefaultApps")
 G.SetFont("s9", "Segoe UI")
 G.MarginX := 10, G.MarginY := 10
 
-EdFta     := G.AddEdit("xm ym w475 ReadOnly")
+EdFta     := G.AddEdit("xm ym w340 ReadOnly")
 BtnBrowse := G.AddButton("x+5 ym-1 w30 h24", "...")
 BtnDl     := G.AddButton("x+5 ym-1 w80 h24", "Download")
+FilterEd  := G.AddEdit("x+15 ym w245")
+SendMessage(0x1501, 1, StrPtr("Filter"), FilterEd)     ; EM_SETCUEBANNER
 
-; Tab strip only; both ListViews live below it and are shown/hidden on tab change
-Tabs := G.AddTab3("xm y+8 w595 h24", ["CSV", "System"])
-Tabs.UseTab()
-
-CsvView := MakeView("csv", "xm y+0", ["Ext", "Icon file", "#", "Current ProgID", "Status"])
-SysView := MakeView("sys", "xp yp",  ["Ext", "ProgID", "Current ProgID", "Status"])
-SysView.lv.Visible := false
-Cur := CsvView
-
+; LV0x10000 = LVS_EX_DOUBLEBUFFER: no flicker / blank areas while resizing
+LV := G.AddListView("xm y+10 w720 r20 Checked NoSort NoSortHdr LV0x10000", SYS_COLS)
 SB := G.AddStatusBar()
 
 BtnBrowse.OnEvent("Click", BrowseFta)
 BtnDl.OnEvent("Click", DownloadAndSet)
-Tabs.OnEvent("Change", OnTab)
+FilterEd.OnEvent("Change", (*) => SetTimer(Render, -250))   ; re-render after typing pauses
+LV.OnEvent("ItemCheck", OnItemCheck)
+LV.OnEvent("ContextMenu", OnLvMenu)
+LV.OnNotify(-12, OnLvCustomDraw)          ; NM_CUSTOMDRAW
+LV.OnNotify(-187, OnLvEmptyMarkup)        ; LVN_GETEMPTYMARKUP
 G.OnEvent("Size", OnSize)
 G.OnEvent("Close", (*) => ExitApp())
 
 ; ---------------------------------------------------------------- Menu bar
 FileMenu := Menu()
-FileMenu.Add("&Open...`tCtrl+O", OpenOtherCsv)
-FileMenu.Add("&Edit CSV", EditCsv)
-FileMenu.Add("&Refresh`tF5", (*) => LoadView(Cur))
+FileMenu.Add("&Open CSV...`tCtrl+O", OpenCsv)
+FileMenu.Add("&Refresh`tF5", (*) => Refresh())
 FileMenu.Add()
-FileMenu.Add("&Backup...", BackupCurrent)
+FileMenu.Add("&Undo last Apply", UndoLastApply)
 FileMenu.Add("Open &Default apps", (*) => Run("ms-settings:defaultapps"))
 FileMenu.Add()
 FileMenu.Add("E&xit", (*) => ExitApp())
@@ -76,8 +84,10 @@ MarkMenu.Add("Check &all", (*) => CheckRows("all"))
 MarkMenu.Add("&Uncheck all", (*) => CheckRows("none"))
 
 ViewMenu := Menu()
-ViewMenu.Add("&Expand all groups", (*) => SetAllGroups(Cur, false))
-ViewMenu.Add("&Collapse all groups", (*) => SetAllGroups(Cur, true))
+ViewMenu.Add("&System apps", (*) => V.kind = "sys" ? 0 : LoadSystem())
+ViewMenu.Add()
+ViewMenu.Add("&Expand all groups", (*) => SetAllGroups(false))
+ViewMenu.Add("&Collapse all groups", (*) => SetAllGroups(true))
 
 MB := MenuBar()
 MB.Add("&File", FileMenu)
@@ -86,11 +96,17 @@ MB.Add("&View", ViewMenu)
 MB.Add("&Apply", ApplyChecked)
 G.MenuBar := MB
 MenuBarRightJustify(MB, 3)        ; push "Apply" to the right edge
+FileMenu.Disable("&Undo last Apply")
 
 HotIfWinActive("ahk_id " G.Hwnd)
-Hotkey("F5", (*) => LoadView(Cur))
-Hotkey("^o", OpenOtherCsv)
+Hotkey("F5", (*) => Refresh())
+Hotkey("^o", OpenCsv)
 HotIfWinActive()
+
+; Esc in the filter field clears it
+HotIf((*) => WinActive("ahk_id " G.Hwnd) && ControlGetFocus("ahk_id " G.Hwnd) = FilterEd.Hwnd)
+Hotkey("Esc", (*) => (FilterEd.Value := "", Render()))
+HotIf()
 
 ; Space toggles all selected rows (native Space toggles only the focused one)
 HotIf(LvFocused)
@@ -98,73 +114,57 @@ Hotkey("Space", (*) => ToggleSelected())
 HotIf()
 
 SetFta(FindFta())
-LoadCsv()
-G.Show()
-if !FileExist(CsvPath) {            ; no csv - start on the System tab
-    Tabs.Value := 2
-    OnTab()
+if A_Args.Length {
+    LoadCsv(A_Args[1])
+    G.Show()
+} else {
+    SetMode("sys")
+    V.emptyText := "Loading..."
+    G.Show()
+    SetTimer(LoadSystem, -50)       ; let the window appear before the scan
 }
-Cur.lv.Focus()                      ; otherwise the read-only path field gets focus with all text selected
+LV.Focus()                          ; otherwise the read-only path field gets focus with all text selected
 
 
-; ---------------------------------------------------------------- Views
+; ---------------------------------------------------------------- View
 
-; A view = one ListView + its rows. "csv" rows come from the csv file,
-; "sys" rows from applications found in the registry.
-MakeView(kind, pos, cols) {
-    ; LV0x10000 = LVS_EX_DOUBLEBUFFER: no flicker / blank areas while resizing
-    lv := G.AddListView(pos " w595 r20 Checked NoSort NoSortHdr LV0x10000", cols)
-    v := {kind: kind, lv: lv, rows: [], cols: cols.Length
-        , colNames: cols, colCurrent: cols.Length - 1, minFit: 0
-        , loaded: false, loading: false, pending: false, emptyText: ""}
-    lv.OnEvent("ItemCheck", (*) => UpdateSB())
-    lv.OnEvent("ContextMenu", OnLvMenu.Bind(v))
-    lv.OnNotify(-12, OnLvCustomDraw.Bind(v))      ; NM_CUSTOMDRAW
-    lv.OnNotify(-187, OnLvEmptyMarkup.Bind(v))    ; LVN_GETEMPTYMARKUP
-    return v
+; Switches the ListView columns, menu check mark and window title
+SetMode(kind) {
+    if V.kind != kind {
+        V.kind := kind
+        V.cols := kind = "csv" ? CSV_COLS : SYS_COLS
+        V.all := [], V.rows := []
+        LV.Delete()
+        LV_RemoveAllGroups(LV)
+        while LV.GetCount("Column")
+            LV.DeleteCol(1)
+        for i, name in V.cols
+            LV.InsertCol(i, , name)
+    }
+    if kind = "sys"
+        ViewMenu.Check("&System apps")
+    else
+        ViewMenu.Uncheck("&System apps")
+    G.Title := kind = "csv" ? CsvPath : "DefaultApps"
 }
+
+Refresh() => V.kind = "csv" ? LoadCsv(CsvPath) : LoadSystem()
 
 NewRow() {
     return {app: "", ext: "", icon: "", idx: 0, progId: "", group: 0, err: "", iconOk: false
         , tried: false, current: "", currentText: "", status: "", bad: false, color: ""}
 }
 
-LoadView(v) => v.kind = "csv" ? LoadCsv() : LoadSystem()
-
-OnTab(*) {
-    global Cur
-    Cur.lv.Visible := false
-    Cur := Tabs.Value = 1 ? CsvView : SysView
-    Cur.lv.Visible := true
-    if !Cur.loaded && !Cur.loading                 ; System may still be loading in the background
-        LoadView(Cur)
-    UpdateSB()
-    if Cur.loading
-        SB.SetText("  Scanning registry...")
-}
-
-; Fills the ListView of a view from v.rows; headers[id] is the title of group id
-FillView(v, headers, collapsed) {
-    lv := v.lv
-    counts := Map()
-    for r in v.rows
-        counts[r.group] := (counts.Has(r.group) ? counts[r.group] : 0) + 1
-
-    lv.Opt("-Redraw")
-    lv.Delete()
-    LV_RemoveAllGroups(lv)
-    for id, header in headers
-        if counts.Has(id)
-            LV_InsertGroup(lv, id, header "  (" counts[id] ")", collapsed)
-    LV_EnableGroups(lv, true)
-
-    il := IL_Create(v.rows.Length + 1, 1, false)
+; Called after loading: icons, statuses and default checks for all rows, then Render()
+FillView(rows, headers, collapsed) {
+    V.all := rows, V.headers := headers, V.collapsed := collapsed
+    il := IL_Create(rows.Length + 1, 1, false)
     IL_Add(il, "shell32.dll", 1)                      ; placeholder for missing icons
-    if old := lv.SetImageList(il, 1)
+    if old := LV.SetImageList(il, 1)
         IL_Destroy(old)
-
+    csv := V.kind = "csv"
     cache := Map(), cache.CaseSense := false
-    for r in v.rows {
+    for r in rows {
         num := 0
         if r.err = "" && r.icon != "" && FileExist(r.icon) {
             key := r.icon "|" r.idx
@@ -173,41 +173,107 @@ FillView(v, headers, collapsed) {
             num := cache[key]
         }
         r.iconOk := num > 0
-        EvalStatus(v, r)
-        check := v.kind = "csv" && !r.bad && r.status != "✔ applied"
-        opt := "Icon" (num ? num : 1) (check ? " Check" : "")
-        ext := r.ext != "" ? "." r.ext : ""
-        if v.kind = "csv"
-            row := lv.Add(opt, ext, r.icon, r.idx, r.currentText, r.status)
-        else
-            row := lv.Add(opt, ext, r.progId, r.currentText, r.status)
-        LV_SetItemGroup(lv, row, r.group)
+        r.iconNum := num ? num : 1
+        EvalStatus(r)
+        r.checked := csv && !r.bad && r.status != "✔ applied"
     }
+    Render(true)
+}
 
-    SizeAllColumns(v)
-    lv.Opt("+Redraw")
-    v.loaded := true
+; Shows the rows of V.all that match the filter (status, ext, ProgID, icon, current, group title)
+Render(sizeColumns := false) {
+    flt := Trim(FilterEd.Value)
+    V.rows := [], counts := Map()
+    for r in V.all {
+        if flt = "" || InStr(r.status " ." r.ext " " r.progId " " r.icon " " r.currentText " " V.headers[r.group], flt) {
+            V.rows.Push(r)
+            counts[r.group] := (counts.Has(r.group) ? counts[r.group] : 0) + 1
+        }
+    }
+    V.bulk := true
+    LV.Opt("-Redraw")
+    LV.Delete()
+    LV_RemoveAllGroups(LV)
+    LV_ResetEmptyText(LV)
+    collapsed := V.collapsed && flt = ""              ; show matches expanded
+    for id, header in V.headers
+        if counts.Has(id)
+            LV_InsertGroup(LV, id, header "  (" counts[id] ")", collapsed)
+    LV_EnableGroups(LV, true)
+    csv := V.kind = "csv"
+    for r in V.rows {
+        opt := "Icon" r.iconNum (r.checked ? " Check" : "")
+        ext := r.ext != "" ? "." r.ext : ""
+        if csv
+            row := LV.Add(opt, r.status, ext, r.icon, r.idx, r.currentText)
+        else
+            row := LV.Add(opt, r.status, ext, r.progId, r.currentText)
+        LV_SetItemGroup(LV, row, r.group)
+    }
+    if sizeColumns
+        SizeAllColumns()
+    LV.Opt("+Redraw")
+    FitCol()                    ; again: the vertical scrollbar appears only after redraw is back on
+    V.bulk := false
     UpdateSB()
 }
 
-; Column 2 takes all free width, but never less than its content
-FitCol(v) {
-    rc := Buffer(16)
-    DllCall("GetClientRect", "Ptr", v.lv.Hwnd, "Ptr", rc)
-    others := 0
-    loop v.cols
-        if A_Index != 2
-            others += SendMessage(0x101D, A_Index - 1, 0, v.lv)          ; LVM_GETCOLUMNWIDTH
-    SendMessage(0x101E, 1, Max(NumGet(rc, 8, "Int") - others, v.minFit), v.lv)  ; LVM_SETCOLUMNWIDTH
+; Updates status / current ProgID / check of the shown rows from their row objects
+UpdateShown() {
+    last := V.cols.Length
+    V.bulk := true
+    for i, r in V.rows {
+        LV.Modify(i, r.checked ? "Check" : "-Check", r.status)
+        LV.Modify(i, "Col" last, r.currentText)
+    }
+    V.bulk := false
+    LV.Redraw()
+    UpdateSB()
 }
 
-EvalStatus(v, r) {
+; Keeps row objects in sync with checkboxes (also clicks and Space)
+OnItemCheck(ctrl, item, checked) {
+    if item && item <= V.rows.Length
+        V.rows[item].checked := checked
+    if !V.bulk
+        UpdateSB()
+}
+
+; FIT_COL takes exactly the free width (long text is cut with "..."), so there is no horizontal scrollbar
+FitCol() {
+    rc := Buffer(16)
+    DllCall("GetClientRect", "Ptr", LV.Hwnd, "Ptr", rc)
+    others := 0
+    loop V.cols.Length
+        if A_Index != FIT_COL
+            others += SendMessage(0x101D, A_Index - 1, 0, LV)          ; LVM_GETCOLUMNWIDTH
+    SendMessage(0x101E, FIT_COL - 1, Max(NumGet(rc, 8, "Int") - others, 60), LV)  ; LVM_SETCOLUMNWIDTH
+}
+
+; AutoHdr on the last column would stretch it to the right edge, so size it by content and header text
+SizeColumn(col) {
+    if col < V.cols.Length
+        return LV.ModifyCol(col, "AutoHdr")
+    LV.ModifyCol(col, "Auto")
+    w := SendMessage(0x101D, col - 1, 0, LV)                         ; LVM_GETCOLUMNWIDTH
+    hw := SendMessage(0x1057, 0, StrPtr(V.cols[col]), LV) + 16       ; LVM_GETSTRINGWIDTHW + padding
+    if hw > w
+        SendMessage(0x101E, col - 1, hw, LV)                         ; LVM_SETCOLUMNWIDTH
+}
+
+SizeAllColumns() {
+    loop V.cols.Length
+        SizeColumn(A_Index)
+    FitCol()
+}
+
+EvalStatus(r) {
     r.current := r.ext != "" ? RegRead(USERCHOICE "." r.ext "\UserChoice", "ProgId", "") : ""
     r.currentText := r.current
     ; No UserChoice: show the fallback from HKCR (HKCU\Software\Classes over HKLM) in parentheses
     if r.current = "" && r.ext != "" && (fb := RegRead("HKCR\." r.ext, "", "")) != ""
         r.currentText := "(" fb ")"
-    csv := v.kind = "csv"
+    csv := V.kind = "csv"
     if r.err != ""
         r.status := "✘ " r.err
     else if csv && !FileExist(r.app)
@@ -228,36 +294,44 @@ EvalStatus(v, r) {
     r.color := r.bad ? CLR_RED_BK : ""
 }
 
-; ---------------------------------------------------------------- CSV tab
-
-ResolveCsv() {
-    if A_Args.Length
-        p := A_Args[1]
-    else {
-        SplitPath(A_ScriptName, , , , &nameNoExt)
-        p := A_ScriptDir "\" nameNoExt ".csv"
+; Re-reads Current ProgID / Status of all rows; resetTried - extensions whose "tried" mark is cleared
+RefreshStatuses(resetTried := "") {
+    for r in V.all {
+        if IsObject(resetTried) && resetTried.Has(r.ext)
+            r.tried := false
+        EvalStatus(r)
     }
-    loop files p                          ; normalize to a full path for the title
-        return A_LoopFileFullPath
-    return p
+    UpdateShown()
 }
 
-LoadCsv() {
-    if FileExist(CsvPath)
-        FileMenu.Enable("&Edit CSV")
-    else
-        FileMenu.Disable("&Edit CSV")
-    if !FileExist(CsvPath) {
-        SplitPath(CsvPath, &fileName)
-        CsvView.emptyText := fileName " not found. Use File > Open... (Ctrl+O) to select a csv file."
-        CsvView.rows := []
-        FillView(CsvView, [], false)
+; ---------------------------------------------------------------- CSV
+
+OpenCsv(*) {
+    dir := A_ScriptDir
+    if CsvPath != ""
+        SplitPath(CsvPath, , &dir)
+    p := FileSelect(3, dir, "Open CSV", "CSV (*.csv)")
+    if p != ""
+        LoadCsv(p)
+}
+
+LoadCsv(path) {
+    global CsvPath
+    loop files path                      ; normalize to a full path for the title
+        path := A_LoopFileFullPath
+    CsvPath := path
+    V.gen++                              ; a system scan still running will be discarded
+    SetMode("csv")
+    if !FileExist(path) {
+        SplitPath(path, &fileName)
+        V.emptyText := fileName " not found. Use File > Open CSV... (Ctrl+O)"
+        FillView([], [], false)
         return
     }
-    CsvView.emptyText := ""
-    try text := FileRead(CsvPath, "UTF-8")
+    V.emptyText := ""
+    try text := FileRead(path, "UTF-8")
     catch as e {
-        MsgBox("Cannot read " CsvPath "`n" e.Message, "DefaultApps", "Iconx")
+        MsgBox("Cannot read " path "`n" e.Message, "DefaultApps", "Iconx")
         return
     }
 
@@ -299,63 +373,33 @@ LoadCsv() {
     }
 
     headers := []
-    for path in groups
-        headers.Push(GroupHeader(path))
-    CsvView.rows := rows
-    FillView(CsvView, headers, false)
-    InvalidateSystem()                             ; System tab hides csv ProgIDs - rescan it
+    for p in groups
+        headers.Push(GroupHeader(p))
+    FillView(rows, headers, false)
 }
 
-OpenOtherCsv(*) {
-    global CsvPath
-    SplitPath(CsvPath, , &dir)
-    p := FileSelect(3, dir, "Open configuration file", "CSV (*.csv)")
-    if p = ""
-        return
-    CsvPath := p
-    G.Title := CsvPath
-    if Tabs.Value != 1 {
-        Tabs.Value := 1
-        OnTab()
-    }
-    LoadCsv()
-}
-
-EditCsv(*) {
-    try Run('*edit "' CsvPath '"')
-    catch
-        Run('notepad.exe "' CsvPath '"')
-}
-
-; ---------------------------------------------------------------- System tab
+; ---------------------------------------------------------------- System apps
 
 ; Applications found in the registry, from three sources (see below).
 ; Grouped by application name: the same app may come from several sources
 ; (e.g. Word from RegisteredApplications without exe and from Applications\WINWORD.EXE)
 LoadSystem() {
-    if SysView.loading {                           ; a reload was requested during the scan
-        SysView.pending := true
+    if V.loading && V.kind = "sys"
         return
-    }
-    SysView.loading := true
-    SysView.emptyText := "Loading..."
-    SysView.rows := []
-    SysView.lv.Delete()
-    if Cur = SysView {
-        DllCall("UpdateWindow", "Ptr", SysView.lv.Hwnd)  ; show "Loading..." right away
-        SB.SetText("  Scanning registry...")
-    }
+    V.loading := true
+    gen := ++V.gen
+    SetMode("sys")
+    V.emptyText := "Loading..."
+    V.all := [], V.rows := []
+    LV.Delete()
+    LV_RemoveAllGroups(LV)
+    LV_ResetEmptyText(LV)
+    DllCall("UpdateWindow", "Ptr", LV.Hwnd)        ; show "Loading..." right away
+    SB.SetText("  Scanning registry...")
 
-    apps := Map(), apps.CaseSense := false        ; name -> {name, exe, exts: Map(ext -> ProgID)}
-
-    ; ProgIDs created from the csv belong to the CSV tab - don't list them twice
-    csvPids := Map(), csvPids.CaseSense := false
-    for r in CsvView.rows
-        csvPids[r.progId] := 1
+    apps := Map(), apps.CaseSense := false        ; name -> {name, exe, hint, exts: Map(ext -> ProgID)}
 
     AddApp(name, exe, ext, pid, hint := "") {
-        if csvPids.Has(pid)
-            return
         if !apps.Has(name) {
             apps[name] := {name: name, exe: exe, hint: hint, exts: Map()}
             apps[name].exts.CaseSense := false
@@ -484,31 +528,11 @@ LoadSystem() {
             rows.Push(r)
         }
     }
-    SysView.rows := rows
-    SysView.emptyText := "No applications found."
-    FillView(SysView, headers, true)               ; groups start collapsed
-    SysView.loading := false
-    if SysView.pending {
-        SysView.pending := false
-        InvalidateSystem()
-    }
-}
-
-; System tab data is outdated: rescan it in the background.
-; The scan runs in a timer thread; the GUI stays usable because AHK keeps
-; processing messages during the loops (and events may interrupt the scan).
-InvalidateSystem() {
-    if SysView.loading {
-        SysView.pending := true
+    V.loading := false
+    if gen != V.gen                                ; a csv was opened during the scan
         return
-    }
-    SysView.loaded := false
-    SetTimer(LoadSystemInBackground, -300)
-}
-
-LoadSystemInBackground() {
-    if !SysView.loaded && !SysView.loading
-        LoadSystem()
+    V.emptyText := "No applications found."
+    FillView(rows, headers, true)                  ; groups start collapsed
 }
 
 ; Microsoft: CompanyName of the exe (or of the module the app name comes from),
@@ -649,12 +673,12 @@ VersionString(path, field) {
 
 ; "5.0.3.0" -> "5.0.3", "1.0.0.0" -> "1"; empty if there is no version resource
 ShortVersion(path) {
-    try v := FileGetVersion(path)
+    try ver := FileGetVersion(path)
     catch
         return ""
-    if RegExMatch(v, "^[0.]*$")
+    if RegExMatch(ver, "^[0.]*$")
         return ""
-    return RegExReplace(v, "(\.0)+$")
+    return RegExReplace(ver, "(\.0)+$")
 }
 
 ; Same semantics as DefaultIcon: idx >= 0 is an icon index, idx < 0 is a resource ID
@@ -667,7 +691,7 @@ AddIcon(il, file, idx) {
     return n                                     ; 1-based icon number, 0 on failure
 }
 
-; ---------------------------------------------------------------- SetUserFTA location
+; ---------------------------------------------------------------- SetUserFTA
 
 ; Search order: PATH -> next to the script -> TEMP
 FindFta() {
@@ -718,76 +742,110 @@ DownloadAndSet(*) {
     UpdateSB()
 }
 
+; Writes a SetUserFTA config file and runs SetUserFTA once
+RunFta(lines) {
+    if lines = ""
+        return
+    cfg := A_Temp "\SetUserFTA_apply.txt"
+    try FileDelete(cfg)
+    FileAppend(lines, cfg, "UTF-8-RAW")
+    ; SetUserFTA Personal Edition waits for a key press without this value
+    RegWrite(1, "REG_DWORD", "HKCU\Software\Kolbicz IT\SetUserFTA", "RunCount")
+    RunWait('"' FtaPath '" "' cfg '"', , "Hide")
+    try FileDelete(cfg)
+    DllCall("shell32\SHChangeNotify", "Int", 0x08000000, "UInt", 0x1000, "Ptr", 0, "Ptr", 0)  ; SHCNE_ASSOCCHANGED, SHCNF_FLUSH
+}
+
+RegisterProgId(r) {
+    cls := "HKCU\Software\Classes\"
+    RegWrite('"' r.app '" "%1"', "REG_SZ", cls r.progId "\shell\open\command")
+    RegWrite(r.icon "," r.idx, "REG_SZ", cls r.progId "\DefaultIcon")
+    RegWrite("", "REG_SZ", cls "." r.ext "\OpenWithProgids", r.progId)
+}
+
 ; ---------------------------------------------------------------- Marks / status bar
 
 UpdateSB() {
     applied := bad := checked := 0
-    for r in Cur.rows {
+    for r in V.all {
         if r.bad
             bad++
         else if r.status = "✔ applied"
             applied++
+        if r.checked
+            checked++
     }
-    row := 0
-    while row := Cur.lv.GetNext(row, "C")
-        checked++
     if checked && FtaPath != ""
         MB.Enable("&Apply")
     else
         MB.Disable("&Apply")
-    SB.SetText(Format("  {} rows   |   {} applied   |   {} errors   |   {} checked"
-        , Cur.rows.Length, applied, bad, checked))
+    shown := V.rows.Length < V.all.Length ? V.rows.Length " of " V.all.Length : V.all.Length
+    SB.SetText(Format("  {} rows   |   {} applied   |   {} errors   |   {} checked", shown, applied, bad, checked))
 }
 
+; Mark menu items work on the shown rows
 CheckRows(mode) {
-    for i, r in Cur.rows {
-        on := mode = "all" || (mode = "new" && !r.bad && r.status != "✔ applied")
-        Cur.lv.Modify(i, on ? "Check" : "-Check")
+    V.bulk := true
+    for i, r in V.rows {
+        r.checked := mode = "all" || (mode = "new" && !r.bad && r.status != "✔ applied")
+        LV.Modify(i, r.checked ? "Check" : "-Check")
     }
+    V.bulk := false
     UpdateSB()
 }
 
-CheckGroup(v, gid, on) {
-    for i, r in v.rows
+CheckGroup(gid, on) {
+    V.bulk := true
+    for i, r in V.rows
         if r.group = gid
-            v.lv.Modify(i, on ? "Check" : "-Check")
+            r.checked := on, LV.Modify(i, on ? "Check" : "-Check")
+    V.bulk := false
     UpdateSB()
 }
 
 ; If any selected row is unchecked - check all selected, otherwise uncheck them
 ToggleSelected() {
     sel := [], allChecked := true, row := 0
-    while row := Cur.lv.GetNext(row) {
+    while row := LV.GetNext(row) {
         sel.Push(row)
-        if !IsChecked(Cur.lv, row)
+        if !V.rows[row].checked
             allChecked := false
     }
+    V.bulk := true
     for row in sel
-        Cur.lv.Modify(row, allChecked ? "-Check" : "Check")
+        V.rows[row].checked := !allChecked, LV.Modify(row, allChecked ? "-Check" : "Check")
+    V.bulk := false
     UpdateSB()
 }
 
-; LVM_GETITEMSTATE with LVIS_STATEIMAGEMASK: state image 2 = checked
-IsChecked(lv, row) => (SendMessage(0x102C, row - 1, 0xF000, lv) >> 12) = 2
-
 LvFocused(*) {
-    try return WinActive("ahk_id " G.Hwnd) && ControlGetFocus("ahk_id " G.Hwnd) = Cur.lv.Hwnd
+    try return WinActive("ahk_id " G.Hwnd) && ControlGetFocus("ahk_id " G.Hwnd) = LV.Hwnd
     return false
+}
+
+SetAllGroups(collapsed) {
+    seen := Map()
+    for r in V.rows
+        if !seen.Has(r.group)
+            seen[r.group] := LV_SetGroupCollapsed(LV, r.group, collapsed)
 }
 
 ; ---------------------------------------------------------------- Actions
 
+; Applies every checked row, also those hidden by the filter
 ApplyChecked(*) {
-    v := Cur
+    global LastUndo
     if !FileExist(FtaPath)
         return MsgBox("SetUserFTA.exe not found.", "DefaultApps", "Icon!")
-    list := [], skipped := 0, row := 0
-    while row := v.lv.GetNext(row, "C") {
+    list := [], skipped := 0
+    for r in V.all {
+        if !r.checked
+            continue
         ; rows that failed in SetUserFTA itself may be retried, other errors are skipped
-        if v.rows[row].bad && !v.rows[row].tried
+        if r.bad && !r.tried
             skipped++
         else
-            list.Push(row)
+            list.Push(r)
     }
     if !list.Length
         return MsgBox("Nothing to apply." (skipped ? "`n" skipped " checked row(s) with errors skipped." : "")
@@ -800,84 +858,77 @@ ApplyChecked(*) {
     G.Opt("+Disabled")
     SB.SetText("  Applying " list.Length " association(s)...")
 
+    ; remember previous choices for "Undo last Apply"
+    LastUndo := []
+    for r in list
+        LastUndo.Push([r.ext, RegRead(USERCHOICE "." r.ext "\UserChoice", "ProgId", "")])
+
     ; 1) register own ProgIDs (csv only), 2) build a config file, 3) run SetUserFTA once
-    cfg := A_Temp "\SetUserFTA_apply.txt"
     lines := ""
-    for row in list {
-        r := v.rows[row]
+    for r in list {
         try {
-            if v.kind = "csv"
+            if V.kind = "csv"
                 RegisterProgId(r)
             lines .= "." r.ext ", " r.progId "`r`n"
         }
         catch as e
             r.err := "registry: " e.Message
     }
-    if lines != "" {
-        try FileDelete(cfg)
-        FileAppend(lines, cfg, "UTF-8-RAW")
-        ; SetUserFTA Personal Edition waits for a key press without this value
-        RegWrite(1, "REG_DWORD", "HKCU\Software\Kolbicz IT\SetUserFTA", "RunCount")
-        RunWait('"' FtaPath '" "' cfg '"', , "Hide")
-        try FileDelete(cfg)
-    }
-    DllCall("shell32\SHChangeNotify", "Int", 0x08000000, "UInt", 0x1000, "Ptr", 0, "Ptr", 0)  ; SHCNE_ASSOCCHANGED, SHCNF_FLUSH
+    RunFta(lines)
 
-    for row in list {
-        r := v.rows[row]
+    for r in list {
         r.tried := true
-        EvalStatus(v, r)
-        v.lv.Modify(row, (r.bad ? "" : "-Check") " Col" v.colCurrent, r.currentText, r.status)
+        EvalStatus(r)
+        if !r.bad
+            r.checked := false
     }
-    ; the other tab shows the same extensions - reload it when it is opened next time
-    if v = CsvView
-        InvalidateSystem()
-    else
-        CsvView.loaded := false
+    FileMenu.Enable("&Undo last Apply")
     G.Opt("-Disabled")
-    v.lv.Redraw()
+    UpdateShown()
+}
+
+; Restores the choices that the last Apply replaced
+UndoLastApply(*) {
+    global LastUndo
+    if !FileExist(FtaPath)
+        return MsgBox("SetUserFTA.exe not found.", "DefaultApps", "Icon!")
+    lines := "", count := 0, noPrev := 0
+    for u in LastUndo {
+        if u[2] = ""
+            noPrev++
+        else
+            lines .= "." u[1] ", " u[2] "`r`n", count++
+    }
+    if !count
+        return MsgBox("Nothing to restore: the changed extensions had no previous choice.", "DefaultApps", "Iconi")
+    msg := "Undo last Apply: restore " count " previous association(s)?"
+        . (noPrev ? "`n`n" noPrev " extension(s) had no previous choice - they stay as they are now." : "")
+    if MsgBox(msg, "DefaultApps", "OKCancel Icon? Owner" G.Hwnd) != "OK"
+        return
+    G.Opt("+Disabled")
+    SB.SetText("  Restoring " count " association(s)...")
+    RunFta(lines)
+    undone := Map(), undone.CaseSense := false
+    for u in LastUndo
+        undone[u[1]] := 1
+    LastUndo := []
+    FileMenu.Disable("&Undo last Apply")
+    RefreshStatuses(undone)
+    G.Opt("-Disabled")
     UpdateSB()
 }
 
-RegisterProgId(r) {
-    cls := "HKCU\Software\Classes\"
-    RegWrite('"' r.app '" "%1"', "REG_SZ", cls r.progId "\shell\open\command")
-    RegWrite(r.icon "," r.idx, "REG_SZ", cls r.progId "\DefaultIcon")
-    RegWrite("", "REG_SZ", cls "." r.ext "\OpenWithProgids", r.progId)
-}
-
-; Saves current UserChoice of every extension of the active tab in SetUserFTA config format
-BackupCurrent(*) {
-    name := "DefaultApps_backup_" FormatTime(, "yyyyMMdd_HHmmss") ".txt"
-    file := FileSelect("S16", A_ScriptDir "\" name, "Save current associations", "Text (*.txt)")
-    if file = ""
-        return
-    out := "# Current associations, " FormatTime(, "yyyy-MM-dd HH:mm") "`r`n"
-        . "# Restore: SetUserFTA.exe <this file>`r`n"
-    seen := Map(), seen.CaseSense := false
-    for r in Cur.rows {
-        if r.ext = "" || seen.Has(r.ext)
-            continue
-        seen[r.ext] := 1
-        pid := RegRead(USERCHOICE "." r.ext "\UserChoice", "ProgId", "")
-        out .= pid != "" ? "." r.ext ", " pid "`r`n" : "# ." r.ext " - not set`r`n"
-    }
-    try FileDelete(file)
-    FileAppend(out, file, "UTF-8-RAW")
-    SB.SetText("  Saved: " file)
-}
-
-OnLvMenu(v, lv, item, isRightClick, x, y) {
+OnLvMenu(lv, item, isRightClick, x, y) {
     if (col := HeaderColumnAt(lv)) != -2 {
-        ShowHeaderMenu(v, col + 1, x, y)
+        ShowHeaderMenu(col + 1, x, y)
         return
     }
-    if !item || item > v.rows.Length
+    if !item || item > V.rows.Length
         return
-    r := v.rows[item]
+    r := V.rows[item]
     m := Menu()
-    m.Add("Check group", (*) => CheckGroup(v, r.group, true))
-    m.Add("Uncheck group", (*) => CheckGroup(v, r.group, false))
+    m.Add("Check group", (*) => CheckGroup(r.group, true))
+    m.Add("Uncheck group", (*) => CheckGroup(r.group, false))
     m.Add()
     m.Add("Show exe in Explorer", (*) => ShowInExplorer(r.app))
     m.Add("Show icon file in Explorer", (*) => ShowInExplorer(r.icon))
@@ -886,6 +937,59 @@ OnLvMenu(v, lv, item, isRightClick, x, y) {
     if r.icon = "" || !FileExist(r.icon)
         m.Disable("Show icon file in Explorer")
     m.Show(x, y)
+}
+
+ShowHeaderMenu(col, x, y) {
+    m := Menu()
+    m.Add("Size column to fit", (*) => SizeColumn(col))
+    m.Add("Size all columns to fit", (*) => SizeAllColumns())
+    if col < 1
+        m.Disable("Size column to fit")
+    m.Show(x, y)
+}
+
+OnSize(gui, minMax, w, h) {
+    if minMax = -1
+        return
+    FilterEd.GetPos(&fx)
+    FilterEd.Move(, , w - 10 - fx)
+    LV.GetPos(, &ly)
+    SB.GetPos(, , , &sh)
+    LV.Move(, , w - 20, h - ly - sh - 8)
+    FitCol()
+}
+
+; Row background: red = error; selected rows keep normal highlight
+OnLvCustomDraw(lv, lParam) {
+    static oStage := A_PtrSize = 8 ? 24 : 12
+    static oItem  := A_PtrSize = 8 ? 56 : 36
+    static oBk    := A_PtrSize = 8 ? 84 : 52
+    static oType  := A_PtrSize = 8 ? 92 : 60
+    stage := NumGet(lParam, oStage, "UInt")
+    if stage = 0x1                                    ; CDDS_PREPAINT
+        return 0x20                                   ; CDRF_NOTIFYITEMDRAW
+    if stage != 0x10001                               ; CDDS_ITEMPREPAINT
+        return 0
+    if NumGet(lParam, oType, "UInt")                  ; LVCDI_GROUP: skip group headers
+        return 0
+    row := NumGet(lParam, oItem, "UPtr") + 1
+    if row > V.rows.Length || V.rows[row].color = ""
+        return 0
+    if SendMessage(0x102C, row - 1, 0x2, lv) & 0x2    ; LVM_GETITEMSTATE, LVIS_SELECTED
+        return 0
+    NumPut("UInt", V.rows[row].color, lParam, oBk)
+    return 0x2                                        ; CDRF_NEWFONT
+}
+
+; Text shown in the middle of an empty ListView
+OnLvEmptyMarkup(lv, lParam) {
+    static oFlags := A_PtrSize = 8 ? 24 : 12               ; NMLVEMPTYMARKUP.dwFlags
+    text := V.all.Length ? "Nothing matches the filter." : V.emptyText
+    if text = ""
+        return false
+    NumPut("UInt", 1, lParam, oFlags)                      ; EMF_CENTERED
+    StrPut(text, lParam + oFlags + 4, 2084, "UTF-16")
+    return true
 }
 
 ; Column under the mouse on the ListView header: 0-based index, -1 = empty header area, -2 = not on header
@@ -903,46 +1007,7 @@ HeaderColumnAt(lv) {
     return SendMessage(0x1206, 0, hti, hdr)                ; HDM_HITTEST
 }
 
-ShowHeaderMenu(v, col, x, y) {
-    m := Menu()
-    m.Add("Size column to fit", (*) => SizeColumn(v, col))
-    m.Add("Size all columns to fit", (*) => SizeAllColumns(v))
-    if col < 1
-        m.Disable("Size column to fit")
-    m.Show(x, y)
-}
-
-; AutoHdr on the last column would stretch it to the right edge, so size it by content and header text
-SizeColumn(v, col) {
-    if col < v.cols
-        return v.lv.ModifyCol(col, "AutoHdr")
-    v.lv.ModifyCol(col, "Auto")
-    w := SendMessage(0x101D, col - 1, 0, v.lv)                         ; LVM_GETCOLUMNWIDTH
-    hw := SendMessage(0x1057, 0, StrPtr(v.colNames[col]), v.lv) + 16   ; LVM_GETSTRINGWIDTHW + padding
-    if hw > w
-        SendMessage(0x101E, col - 1, hw, v.lv)                         ; LVM_SETCOLUMNWIDTH
-}
-
-SizeAllColumns(v) {
-    loop v.cols
-        SizeColumn(v, A_Index)
-    v.minFit := SendMessage(0x101D, 1, 0, v.lv)            ; LVM_GETCOLUMNWIDTH
-    FitCol(v)
-}
-
 ShowInExplorer(p) => Run('explorer.exe /select,"' p '"')
-
-OnSize(gui, minMax, w, h) {
-    if minMax = -1
-        return
-    Tabs.Move(, , w - 20)
-    SB.GetPos(, , , &sh)
-    for v in [CsvView, SysView] {
-        v.lv.GetPos(, &ly)
-        v.lv.Move(, , w - 20, h - ly - sh - 8)
-        FitCol(v)
-    }
-}
 
 ; ---------------------------------------------------------------- Menu / ListView helpers
 
@@ -958,39 +1023,11 @@ MenuBarRightJustify(mb, pos) {
     DllCall("DrawMenuBar", "Ptr", G.Hwnd)
 }
 
-; Row background: red = error; selected rows keep normal highlight
-OnLvCustomDraw(v, lv, lParam) {
-    static oStage := A_PtrSize = 8 ? 24 : 12
-    static oItem  := A_PtrSize = 8 ? 56 : 36
-    static oBk    := A_PtrSize = 8 ? 84 : 52
-    static oType  := A_PtrSize = 8 ? 92 : 60
-    stage := NumGet(lParam, oStage, "UInt")
-    if stage = 0x1                                    ; CDDS_PREPAINT
-        return 0x20                                   ; CDRF_NOTIFYITEMDRAW
-    if stage != 0x10001                               ; CDDS_ITEMPREPAINT
-        return 0
-    if NumGet(lParam, oType, "UInt")                  ; LVCDI_GROUP: skip group headers
-        return 0
-    row := NumGet(lParam, oItem, "UPtr") + 1
-    if row > v.rows.Length || v.rows[row].color = ""
-        return 0
-    if SendMessage(0x102C, row - 1, 0x2, lv) & 0x2    ; LVM_GETITEMSTATE, LVIS_SELECTED
-        return 0
-    NumPut("UInt", v.rows[row].color, lParam, oBk)
-    return 0x2                                        ; CDRF_NEWFONT
-}
-
-; Text shown in the middle of an empty ListView
-OnLvEmptyMarkup(v, lv, lParam) {
-    static oFlags := A_PtrSize = 8 ? 24 : 12               ; NMLVEMPTYMARKUP.dwFlags
-    if v.emptyText = ""
-        return false
-    NumPut("UInt", 1, lParam, oFlags)                      ; EMF_CENTERED
-    StrPut(v.emptyText, lParam + oFlags + 4, 2084, "UTF-16")
-    return true
-}
+; The ListView caches the LVN_GETEMPTYMARKUP text - ask it to request the text again
+LV_ResetEmptyText(lv) => SendMessage(0x1054, 0, 0, lv)        ; LVM_RESETEMPTYTEXT
 
 LV_EnableGroups(lv, on) => SendMessage(0x109D, on, 0, lv)     ; LVM_ENABLEGROUPVIEW
+
 LV_RemoveAllGroups(lv) => SendMessage(0x10A0, 0, 0, lv)       ; LVM_REMOVEALLGROUPS
 
 LV_InsertGroup(lv, id, header, collapsed := false) {
@@ -1005,13 +1042,6 @@ LV_InsertGroup(lv, id, header, collapsed := false) {
     NumPut("UInt", 0x8 | 0x1, g, oState - 4)               ; stateMask = LVGS_COLLAPSIBLE | LVGS_COLLAPSED
     NumPut("UInt", 0x8 | (collapsed ? 0x1 : 0), g, oState) ; state
     return SendMessage(0x1091, -1, g, lv)                  ; LVM_INSERTGROUP
-}
-
-SetAllGroups(v, collapsed) {
-    seen := Map()
-    for r in v.rows
-        if !seen.Has(r.group)
-            seen[r.group] := LV_SetGroupCollapsed(v.lv, r.group, collapsed)
 }
 
 LV_SetGroupCollapsed(lv, id, collapsed) {
