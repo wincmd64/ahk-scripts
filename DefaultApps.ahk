@@ -154,7 +154,7 @@ Refresh() => V.kind = "csv" ? LoadCsv(CsvPath) : LoadSystem()
 
 NewRow() {
     return {app: "", ext: "", icon: "", idx: 0, progId: "", group: 0, err: "", iconOk: false
-        , tried: false, current: "", currentText: "", status: "", bad: false, color: ""}
+        , tried: false, current: "", currentText: "", status: "", bad: false, ok: false, color: ""}
 }
 
 ; Called after loading: icons, statuses and default checks for all rows, then Render()
@@ -177,7 +177,7 @@ FillView(rows, headers, collapsed) {
         r.iconOk := num > 0
         r.iconNum := num ? num : 1
         EvalStatus(r)
-        r.checked := csv && !r.bad && r.status != "✔ applied"
+        r.checked := csv && !r.bad && !r.ok
     }
     Render(true)
 }
@@ -276,7 +276,8 @@ EvalStatus(r) {
     r.current := r.ext != "" ? RegRead(USERCHOICE "." r.ext "\UserChoice", "ProgId", "") : ""
     r.currentText := r.current
     ; No UserChoice: show the fallback from HKCR (HKCU\Software\Classes over HKLM) in parentheses
-    if r.current = "" && r.ext != "" && (fb := RegRead("HKCR\." r.ext, "", "")) != ""
+    fb := r.current = "" && r.ext != "" ? RegRead("HKCR\." r.ext, "", "") : ""
+    if fb != ""
         r.currentText := "(" fb ")"
     csv := V.kind = "csv"
     if r.err != ""
@@ -289,6 +290,8 @@ EvalStatus(r) {
         r.status := "✘ icon #" r.idx " not loaded"
     else if r.current = r.progId
         r.status := "✔ applied"
+    else if r.current = "" && fb = r.progId      ; no user choice, but the system default is this app
+        r.status := "✔ default"
     else if InStr("," UCPD_EXTS ",", "," r.ext ",")
         r.status := "✘ protected"
     else if r.tried
@@ -296,6 +299,7 @@ EvalStatus(r) {
     else
         r.status := ""
     r.bad := SubStr(r.status, 1, 1) = "✘"
+    r.ok  := SubStr(r.status, 1, 1) = "✔"
     r.color := r.bad ? CLR_RED_BK : ""
 }
 
@@ -775,7 +779,7 @@ UpdateSB() {
     for r in V.all {
         if r.bad
             bad++
-        else if r.status = "✔ applied"
+        else if r.ok
             applied++
         if r.checked
             checked++
@@ -792,7 +796,7 @@ UpdateSB() {
 CheckRows(mode) {
     V.bulk := true
     for i, r in V.rows {
-        r.checked := mode = "all" || (mode = "new" && !r.bad && r.status != "✔ applied")
+        r.checked := mode = "all" || (mode = "new" && !r.bad && !r.ok)
         LV.Modify(i, r.checked ? "Check" : "-Check")
     }
     V.bulk := false
