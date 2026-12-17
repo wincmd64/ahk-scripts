@@ -30,7 +30,9 @@ USERCHOICE := "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\
 UCPD_EXTS  := "pdf"        ; extensions protected by UCPD.sys
 CSV_COLS   := ["Status", "Ext", "Icon file", "#", "Current ProgID"]
 SYS_COLS   := ["Status", "Ext", "ProgID", "Current ProgID"]
-FIT_COL    := 3            ; "Icon file" / "ProgID" takes the free width
+; Column widths: Status and Ext fit their content up to a limit, "#" fits its content;
+; the free width is split equally between column 3 (Icon file / ProgID) and the last one (Current ProgID)
+MAX_COL_W  := Map("Status", 150, "Ext", 90)
 
 FtaPath  := ""
 CsvPath  := ""
@@ -239,26 +241,29 @@ OnItemCheck(ctrl, item, checked) {
         UpdateSB()
 }
 
-; FIT_COL takes exactly the free width (long text is cut with "..."), so there is no horizontal scrollbar
+; Splits the free width between the flexible columns, so there is no horizontal scrollbar
 FitCol() {
+    flex := [3, V.cols.Length]
     rc := Buffer(16)
     DllCall("GetClientRect", "Ptr", LV.Hwnd, "Ptr", rc)
-    others := 0
+    fixed := 0
     loop V.cols.Length
-        if A_Index != FIT_COL
-            others += SendMessage(0x101D, A_Index - 1, 0, LV)          ; LVM_GETCOLUMNWIDTH
-    SendMessage(0x101E, FIT_COL - 1, Max(NumGet(rc, 8, "Int") - others, 60), LV)  ; LVM_SETCOLUMNWIDTH
+        if A_Index != flex[1] && A_Index != flex[2]
+            fixed += SendMessage(0x101D, A_Index - 1, 0, LV)           ; LVM_GETCOLUMNWIDTH
+    w := Max((NumGet(rc, 8, "Int") - fixed) // 2, 60)
+    for col in flex
+        SendMessage(0x101E, col - 1, w, LV)                            ; LVM_SETCOLUMNWIDTH
 }
 
-; AutoHdr on the last column would stretch it to the right edge, so size it by content and header text
+; Fits a column to its content and header; Status / Ext are limited by MAX_COL_W
 SizeColumn(col) {
-    if col < V.cols.Length
-        return LV.ModifyCol(col, "AutoHdr")
     LV.ModifyCol(col, "Auto")
-    w := SendMessage(0x101D, col - 1, 0, LV)                         ; LVM_GETCOLUMNWIDTH
-    hw := SendMessage(0x1057, 0, StrPtr(V.cols[col]), LV) + 16       ; LVM_GETSTRINGWIDTHW + padding
-    if hw > w
-        SendMessage(0x101E, col - 1, hw, LV)                         ; LVM_SETCOLUMNWIDTH
+    w := SendMessage(0x101D, col - 1, 0, LV)                           ; LVM_GETCOLUMNWIDTH
+    hw := SendMessage(0x1057, 0, StrPtr(V.cols[col]), LV) + 16         ; LVM_GETSTRINGWIDTHW + padding
+    w := Max(w, hw)
+    if MAX_COL_W.Has(V.cols[col])
+        w := Min(w, Round(MAX_COL_W[V.cols[col]] * A_ScreenDPI / 96))
+    SendMessage(0x101E, col - 1, w, LV)                                ; LVM_SETCOLUMNWIDTH
 }
 
 SizeAllColumns() {
