@@ -4,12 +4,19 @@
     Applies per-user file associations via SetUserFTA.exe. No admin rights required.
 
     System apps  (default) Installed applications found in the registry: RegisteredApplications,
-                 Classes\Applications\*.exe\SupportedTypes and default ProgIDs of HKCR\.ext.
-                 Third-party apps first, Microsoft and Store (UWP) apps after them.
+                 Classes\Applications\*.exe\SupportedTypes, default ProgIDs of HKCR\.ext
+                 and the current user choices (UserChoice).
+                 Third-party apps first, Microsoft and Store (UWP) apps after them,
+                 "Other system defaults" (types no app declares) at the end.
                  Click a group header, press Space and Apply to make an app the default.
     CSV          File > Open CSV (or a csv passed as the first argument): portable apps,
                  grouped by exe. For each line a ProgID "<exe name>_<ext>" is registered
                  in HKCU\Software\Classes.
+
+    Command line:
+      DefaultApps.exe <file.csv>             open a csv
+      DefaultApps.exe /export [folder|file]  no window: export system apps and exit
+                                             (default: next to the exe, named by computer and user)
 
     SetUserFTA.exe is looked up in PATH, next to the script and in TEMP;
     "Download" gets it from setuserfta.com into TEMP.
@@ -28,6 +35,9 @@ FTA_URL    := "https://setuserfta.com/SetUserFTA.zip"
 CLR_RED_BK := 0xD8D8FF     ; BGR
 USERCHOICE := "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\"
 UCPD_EXTS  := "pdf"        ; extensions protected by UCPD.sys
+; hosts that run many unrelated apps: never group or merge by them
+; (LaunchWinApp.exe starts packaged apps, e.g. Notepads from the Store)
+SHARED_HOSTS := "i)\\(rundll32|explorer|OpenWith|dllhost|LaunchWinApp)\.exe$"
 CSV_COLS   := ["Status", "Ext", "Icon file", "#", "Current ProgID"]
 SYS_COLS   := ["Status", "Ext", "ProgID", "Current ProgID"]
 ; Column widths: Status and Ext fit their content up to a limit, "#" fits its content;
@@ -73,10 +83,11 @@ FileMenu := Menu()
 FileMenu.Add("&Open CSV...`tCtrl+O", OpenCsv)
 FileMenu.Add("&Refresh`tF5", (*) => Refresh())
 FileMenu.Add()
+FileMenu.Add("E&xport...", ExportRows)
 FileMenu.Add("&Undo last Apply", UndoLastApply)
 FileMenu.Add("Open &Default apps", (*) => Run("ms-settings:defaultapps"))
 FileMenu.Add()
-FileMenu.Add("E&xit", (*) => ExitApp())
+FileMenu.Add("&Exit", (*) => ExitApp())
 
 MarkMenu := Menu()
 MarkMenu.Add("Check &selected`tSpace", (*) => ToggleSelected())
@@ -113,9 +124,21 @@ HotIf()
 ; Space toggles all selected rows (native Space toggles only the focused one)
 HotIf(LvFocused)
 Hotkey("Space", (*) => ToggleSelected())
+Hotkey("^c", (*) => CopySelected())
 HotIf()
 
 SetFta(FindFta())
+; DefaultApps.exe /export [folder or file] - no window: scan system apps, write the export, exit.
+; Exit code: 0 - ok, 1 - the file could not be written
+if A_Args.Length && A_Args[1] = "/export" {
+    target := A_Args.Length >= 2 ? A_Args[2] : A_ScriptDir
+    if InStr(FileExist(target), "D") || SubStr(target, -1) = "\"
+        target := RTrim(target, "\") "\" ExportFileName()
+    SetMode("sys")
+    LoadSystem()
+    ExitApp(WriteExport(target) ? 0 : 1)
+}
+
 if A_Args.Length {
     LoadCsv(A_Args[1])
     G.Show()
@@ -296,6 +319,8 @@ EvalStatus(r) {
         r.status := "✘ icon #" r.idx " not loaded"
     else if r.current = r.progId
         r.status := "✔ applied"
+    else if r.current != "" && r.app != "" && ExeOfProgId(r.current) = r.app
+        r.status := "✔ applied"                   ; another ProgID of the same exe (e.g. json_auto_file)
     else if r.current = "" && fb = r.progId      ; no user choice, but the system default is this app
         r.status := "✔ default"
     else if InStr("," UCPD_EXTS ",", "," r.ext ",")
@@ -395,7 +420,7 @@ LoadCsv(path) {
 
 ; ---------------------------------------------------------------- System apps
 
-; Applications found in the registry, from three sources (see below).
+; Applications found in the registry, from four sources (see below), plus "Other system defaults".
 ; Grouped by application name: the same app may come from several sources
 ; (e.g. Word from RegisteredApplications without exe and from Applications\WINWORD.EXE)
 LoadSystem() {
@@ -414,7 +439,10 @@ LoadSystem() {
 
     apps := Map(), apps.CaseSense := false        ; name -> {name, exe, hint, exts: Map(ext -> ProgID)}
 
+    byExe := Map(), byExe.CaseSense := false      ; exe -> name: one group per exe, even under different names
     AddApp(name, exe, ext, pid, hint := "") {
+        if exe != "" && byExe.Has(exe)
+            name := byExe[exe]
         if !apps.Has(name) {
             apps[name] := {name: name, exe: exe, hint: hint, exts: Map()}
             apps[name].exts.CaseSense := false
@@ -422,6 +450,8 @@ LoadSystem() {
         a := apps[name]
         if a.exe = "" && exe != ""
             a.exe := exe
+        if a.exe != "" && !byExe.Has(a.exe) && !(a.exe ~= SHARED_HOSTS)
+            byExe[a.exe] := name
         if a.hint = "" && hint != ""
             a.hint := hint
         if !a.exts.Has(ext)
@@ -453,6 +483,8 @@ LoadSystem() {
             for e in exts
                 if (exe := ExeFromCommand(RegRead("HKCR\" e[2] "\shell\open\command", "", ""))) != ""
                     break
+            if exe ~= "i)\\LaunchWinApp\.exe$"      ; packaged app: the launcher says nothing about it
+                exe := ""
             for e in exts
                 AddApp(name, exe, e[1], e[2], hint)
         }
@@ -486,24 +518,24 @@ LoadSystem() {
         }
     }
 
-    ; 3) Default ProgID of every HKCR\.ext, grouped by the exe of its open command.
-    ;    Catches apps that only create ProgIDs (e.g. 7-Zip after "Tools > Options > System").
-    ;    rundll32/explorer/... open many unrelated types - skipped.
+    ; Adds ext -> ProgID to the app of the exe from the ProgID's open command; false if there is no usable exe.
+    ; toKnown = false: add to apps found in 1) / 2) only ProgIDs from the same install folder
+    ; (Access.Shortcut.Form.1 -> MSACCESS.EXE yes, VisioViewer.Viewer -> msedge.exe no)
     exeToName := Map(), exeToName.CaseSense := false   ; reuse names of apps found above
     for key, a in apps
         if a.exe != ""
             exeToName[a.exe] := a.name
-    skipExes := "i)\\(rundll32|explorer|OpenWith|dllhost)\.exe$"
-    loop reg "HKCR", "K" {
-        ext := A_LoopRegName
-        if SubStr(ext, 1, 1) != "."
-            continue
-        pid := RegRead("HKCR\" ext, "", "")
-        if pid = ""
-            continue
+    knownExes := exeToName.Clone()
+    orphans := []                                  ; [ext, ProgID, exe] skipped by 3) - see "Other system defaults"
+    AddByExe(ext, pid, toKnown) {
         exe := ExeFromCommand(RegRead("HKCR\" pid "\shell\open\command", "", ""))
-        if exe = "" || exe ~= skipExes || !FileExist(exe)
-            continue
+        if exe = "" || !FileExist(exe)
+            return false
+        if exe ~= SHARED_HOSTS || (!toKnown && knownExes.Has(exe) && !SameInstallDir(pid, exe)) {
+            if !toKnown
+                orphans.Push([ext, pid, exe])
+            return !toKnown
+        }
         if !exeToName.Has(exe) {
             name := FileDescription(exe)
             if name = ""
@@ -511,19 +543,49 @@ LoadSystem() {
             exeToName[exe] := name
         }
         AddApp(exeToName[exe], exe, ext, pid, exe)
+        return true
+    }
+
+    ; 3) Default ProgID of every HKCR\.ext, grouped by the exe of its open command.
+    ;    Catches apps that only create ProgIDs (e.g. 7-Zip after "Tools > Options > System").
+    ;    rundll32/explorer/... open many unrelated types - skipped.
+    loop reg "HKCR", "K" {
+        ext := A_LoopRegName
+        if SubStr(ext, 1, 1) = "." && (pid := RegRead("HKCR\" ext, "", "")) != ""
+            AddByExe(ext, pid, false)
+    }
+
+    ; 4) Current user choices: the app that opens an extension now is always listed for it,
+    ;    even if it does not declare the type (e.g. "Applications\notepad++.exe" for .txt
+    ;    after "Open with > Always"). Store apps without an exe go to the app that owns the ProgID.
+    pidOwner := Map(), pidOwner.CaseSense := false
+    for key, a in apps
+        for e, pid in a.exts
+            pidOwner[pid] := a.name
+    loop reg RTrim(USERCHOICE, "\"), "K" {
+        ext := A_LoopRegName
+        if SubStr(ext, 1, 1) != "."
+            continue
+        pid := RegRead(USERCHOICE ext "\UserChoice", "ProgId", "")
+        if pid = "" || AddByExe(ext, pid, true)
+            continue
+        if pidOwner.Has(pid)
+            AddApp(pidOwner[pid], "", ext, pid)
     }
 
     ; Map enumerates keys in order, so groups come sorted by application name;
-    ; third-party desktop apps go first; Microsoft and Store (UWP) apps after them
-    thirdParty := [], microsoft := []
+    ; order: third-party desktop apps, third-party Store (UWP) apps, then Microsoft ones
+    thirdParty := [], thirdUwp := [], microsoft := []
     for key, a in apps {
-        if IsMicrosoftApp(a) || IsUwpApp(a)
+        if IsMicrosoftApp(a)
             microsoft.Push(a)
+        else if IsUwpApp(a)
+            thirdUwp.Push(a)
         else
             thirdParty.Push(a)
     }
     rows := [], headers := []
-    for list in [thirdParty, microsoft]
+    for list in [thirdParty, thirdUwp, microsoft]
       for a in list {
         name := a.name
         if IsMicrosoftApp(a) && !(name ~= "i)^Microsoft\b")
@@ -543,6 +605,36 @@ LoadSystem() {
             rows.Push(r)
         }
     }
+
+    ; Other system defaults (last group): extensions no app above lists, whose default ProgID
+    ; runs a shared host (rundll32...) or an app that did not declare the type (VisioViewer -> msedge)
+    listed := Map(), listed.CaseSense := false
+    for key, a in apps
+        for e in a.exts
+            listed[e] := 1
+    other := [], list := ""
+    for o in orphans
+        if !listed.Has(o[1])
+            listed[o[1]] := 1, other.Push(o), list .= o[1] "`t" other.Length "`n"
+    if other.Length {                              ; Loop Reg goes in reverse order - sort by extension
+        sorted := []
+        for line in StrSplit(Sort(RTrim(list, "`n")), "`n")
+            sorted.Push(other[Integer(StrSplit(line, "`t")[2])])
+        other := sorted
+    }
+    if other.Length {
+        headers.Push("Other system defaults")
+        for o in other {
+            r := NewRow()
+            r.ext := LTrim(o[1], "."), r.progId := o[2], r.app := o[3], r.group := headers.Length
+            ParseIconLocation(RegRead("HKCR\" o[2] "\DefaultIcon", "", ""), &file, &idx)
+            if file = "" || InStr(file, "%1")
+                file := o[3], idx := 0
+            r.icon := file, r.idx := idx
+            rows.Push(r)
+        }
+    }
+
     V.loading := false
     if gen != V.gen                                ; a csv was opened during the scan
         return
@@ -550,15 +642,20 @@ LoadSystem() {
     FillView(rows, headers, true)                  ; groups start collapsed
 }
 
-; Microsoft: CompanyName of the exe (or of the module the app name comes from),
-; or a Store package name starting with "Microsoft."
+; Microsoft: app name starting with "Microsoft", CompanyName of the exe (or of the module
+; the app name comes from), or a Microsoft Store package
 IsMicrosoftApp(a) {
     if a.HasOwnProp("isMs")
         return a.isMs
+    if a.name ~= "i)^Microsoft\b"                ; e.g. Clipchamp: package "Clipchamp.Clipchamp", name "Microsoft Clipchamp"
+        return a.isMs := true
     for f in [a.exe, a.hint]
         if f != "" && InStr(f, "\") && FileExist(f)
-            return a.isMs := InStr(VersionString(f, "CompanyName"), "Microsoft") > 0
-    return a.isMs := SubStr(StoreAppId(a), 1, 10) = "Microsoft."
+            return a.isMs := InStr(VersionString(f, "CompanyName", true), "Microsoft") > 0   ; neutral: same on any UI language
+    ; Store package: name "Microsoft.*" or a Microsoft publisher id in the family name
+    ; (8wekyb3d8bbwe - Microsoft Corporation, cw5n1h2txyewy - Microsoft Windows, e.g. File Explorer)
+    id := StoreAppId(a)
+    return a.isMs := SubStr(id, 1, 10) = "Microsoft." || id ~= "i)_(8wekyb3d8bbwe|cw5n1h2txyewy)!"
 }
 
 ; Store (UWP) app: AppX ProgID, exe inside WindowsApps or a Store execution alias (Applications\mspaint.exe)
@@ -583,6 +680,27 @@ ParseIconLocation(s, &file, &idx) {
     if RegExMatch(s, "^(.*?),\s*(-?\d+)$", &m)
         s := m[1], idx := Integer(m[2])
     file := ExpandEnv(Trim(s, " `""))
+}
+
+; Does the ProgID's icon come from the same install folder as exe ("C:\Program Files\Microsoft Office")?
+; No icon - assume it does
+SameInstallDir(pid, exe) {
+    ParseIconLocation(RegRead("HKCR\" pid "\DefaultIcon", "", ""), &file, &idx)
+    return file = "" || InStr(file, "%1") || InstallDir(file) = InstallDir(exe)
+}
+
+; Drive + two folders: "C:\Program Files\Microsoft Office\Root\x.exe" -> "C:\Program Files\Microsoft Office"
+InstallDir(path) {
+    p := StrSplit(path, "\")
+    return p.Length >= 4 ? p[1] "\" p[2] "\" p[3] : ""
+}
+
+; exe of a ProgID's open command (cached)
+ExeOfProgId(pid) {
+    static cache := Map()
+    if !cache.Has(pid)
+        cache[pid] := ExeFromCommand(RegRead("HKCR\" pid "\shell\open\command", "", ""))
+    return cache[pid]
 }
 
 ExeFromCommand(cmd) {
@@ -668,12 +786,15 @@ GroupHeader(path, name := "") {
 FileDescription(path) => VersionString(path, "FileDescription")
 
 ; A string from the exe version resource (own languages first, then common fallbacks)
-VersionString(path, field) {
-    size := DllCall("version\GetFileVersionInfoSizeW", "Str", path, "Ptr", 0, "UInt")
+; neutral = true: the language-neutral (usually English) strings from the exe itself,
+; not the localized ones from its .mui file ("Microsoft Corporation", not "Корпорация Майкрософт")
+VersionString(path, field, neutral := false) {
+    flags := neutral ? 0x02 : 0x01                 ; FILE_VER_GET_NEUTRAL : FILE_VER_GET_LOCALISED
+    size := DllCall("version\GetFileVersionInfoSizeExW", "UInt", flags, "Str", path, "Ptr", 0, "UInt")
     if !size
         return ""
     buf := Buffer(size)
-    if !DllCall("version\GetFileVersionInfoW", "Str", path, "UInt", 0, "UInt", size, "Ptr", buf)
+    if !DllCall("version\GetFileVersionInfoExW", "UInt", flags, "Str", path, "UInt", 0, "UInt", size, "Ptr", buf)
         return ""
     langs := [], p := 0, len := 0
     if DllCall("version\VerQueryValueW", "Ptr", buf, "Str", "\VarFileInfo\Translation", "Ptr*", &p, "UInt*", &len) && len >= 4
@@ -933,6 +1054,50 @@ UndoLastApply(*) {
     UpdateSB()
 }
 
+; Tab-separated text of rows (for sharing / pasting into a spreadsheet)
+RowsToText(rows) {
+    out := "Group`tStatus`tExt`tProgID`tCurrent ProgID`tIcon`tExe`r`n"
+    for r in rows
+        out .= V.headers[r.group] "`t" r.status "`t" (r.ext != "" ? "." r.ext : "") "`t" r.progId
+            . "`t" r.currentText "`t" (r.icon != "" ? r.icon "," r.idx : "") "`t" r.app "`r`n"
+    return out
+}
+
+; "DefaultApps_system_PC01_user_20261217_154500.txt"
+ExportFileName() => "DefaultApps_" (V.kind = "csv" ? "csv" : "system") "_" A_ComputerName "_" A_UserName
+    . "_" FormatTime(, "yyyyMMdd_HHmmss") ".txt"
+
+; File > Export: the shown rows (all of them when the filter is empty)
+ExportRows(*) {
+    file := FileSelect("S16", A_ScriptDir "\" ExportFileName(), "Export", "Text (*.txt)")
+    if file != "" && WriteExport(file)
+        SB.SetText("  Exported " V.rows.Length " rows: " file)
+}
+
+WriteExport(file) {
+    flt := Trim(FilterEd.Value)
+    head := "# DefaultApps export " FormatTime(, "yyyy-MM-dd HH:mm") " | " (V.kind = "csv" ? CsvPath : "System apps")
+        . " | Windows " A_OSVersion " | computer: " A_ComputerName " | user: " A_UserName
+        . (flt != "" ? " | filter: " flt : "") " | " V.rows.Length " of " V.all.Length " rows`r`n"
+    try {
+        try FileDelete(file)
+        FileAppend(head RowsToText(V.rows), file, "UTF-8")
+        return true
+    }
+    return false
+}
+
+; Ctrl+C in the list: selected rows to the clipboard
+CopySelected() {
+    sel := [], row := 0
+    while row := LV.GetNext(row)
+        sel.Push(V.rows[row])
+    if sel.Length {
+        A_Clipboard := RowsToText(sel)
+        SB.SetText("  Copied " sel.Length " row(s)")
+    }
+}
+
 OnLvMenu(lv, item, isRightClick, x, y) {
     if (col := HeaderColumnAt(lv)) != -2 {
         ShowHeaderMenu(col + 1, x, y)
@@ -944,6 +1109,8 @@ OnLvMenu(lv, item, isRightClick, x, y) {
     m := Menu()
     m.Add("Check group", (*) => CheckGroup(r.group, true))
     m.Add("Uncheck group", (*) => CheckGroup(r.group, false))
+    m.Add()
+    m.Add("Copy selected rows`tCtrl+C", (*) => CopySelected())
     m.Add()
     m.Add("Show exe in Explorer", (*) => ShowInExplorer(r.app))
     m.Add("Show icon file in Explorer", (*) => ShowInExplorer(r.icon))
