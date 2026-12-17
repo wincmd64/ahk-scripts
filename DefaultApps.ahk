@@ -275,10 +275,16 @@ SizeAllColumns() {
 EvalStatus(r) {
     r.current := r.ext != "" ? RegRead(USERCHOICE "." r.ext "\UserChoice", "ProgId", "") : ""
     r.currentText := r.current
-    ; No UserChoice: show the fallback from HKCR (HKCU\Software\Classes over HKLM) in parentheses
-    fb := r.current = "" && r.ext != "" ? RegRead("HKCR\." r.ext, "", "") : ""
-    if fb != ""
-        r.currentText := "(" fb ")"
+    ; No UserChoice: show the system default and where it comes from
+    ; (HKCU\Software\Classes has priority over HKLM\Software\Classes, together they make HKCR)
+    fb := ""
+    if r.current = "" && r.ext != "" {
+        for root in ["HKCU", "HKLM"]
+            if (fb := RegRead(root "\Software\Classes\." r.ext, "", "")) != "" {
+                r.currentText := root ": " fb
+                break
+            }
+    }
     csv := V.kind = "csv"
     if r.err != ""
         r.status := "✘ " r.err
