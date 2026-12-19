@@ -15,6 +15,7 @@
                  Paths may be relative to the csv folder (IrfanView\i_view64.exe) or use %VARS%.
 
     Command line:
+      DefaultApps.exe                        DefaultApps.csv next to the exe if it exists, else system apps
       DefaultApps.exe <file.csv>             open a csv
       DefaultApps.exe /export [folder|file]  no window: export system apps and exit
                                              (default: next to the exe, named by computer and user)
@@ -140,8 +141,11 @@ if A_Args.Length && A_Args[1] = "/export" {
     ExitApp(WriteExport(target) ? 0 : 1)
 }
 
-if A_Args.Length {
-    LoadCsv(A_Args[1])
+; a csv given on the command line, or <script/exe name>.csv next to it, opens in CSV mode
+SplitPath(A_ScriptName, , , , &selfName)
+defCsv := A_ScriptDir "\" selfName ".csv"
+if A_Args.Length || FileExist(defCsv) {
+    LoadCsv(A_Args.Length ? A_Args[1] : defCsv)
     G.Show()
 } else {
     SetMode("sys")
@@ -889,6 +893,7 @@ SetFta(p) {
     global FtaPath := p
     ver := p != "" ? ShortVersion(p) : ""
     EdFta.Value := p = "" ? "SetUserFTA.exe not found - press Download" : p
+    EdFta.SetFont(p = "" ? "cRed" : "cDefault")   ; red: explains why Apply stays disabled
     ; found: the disabled button shows the version instead of "Download"
     BtnDl.Text := ver != "" ? "v" ver : "Download"
     BtnDl.Enabled := p = ""
