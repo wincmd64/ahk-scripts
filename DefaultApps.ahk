@@ -65,7 +65,7 @@ FilterEd  := G.AddEdit("x+15 ym w245")
 SendMessage(0x1501, 1, StrPtr("Filter"), FilterEd)     ; EM_SETCUEBANNER
 
 ; LV0x10000 = LVS_EX_DOUBLEBUFFER: no flicker / blank areas while resizing
-LV := G.AddListView("xm y+10 w720 r20 Checked NoSort NoSortHdr LV0x10000", SYS_COLS)
+LV := G.AddListView("xm y+10 w760 r28 Checked NoSort NoSortHdr LV0x10000", SYS_COLS)
 SB := G.AddStatusBar()
 
 BtnBrowse.OnEvent("Click", BrowseFta)
@@ -323,6 +323,8 @@ EvalStatus(r) {
         r.status := "✔ applied"                   ; another ProgID of the same exe (e.g. json_auto_file)
     else if r.current = "" && fb = r.progId      ; no user choice, but the system default is this app
         r.status := "✔ default"
+    else if r.current = "" && fb != "" && r.app != "" && ExeOfProgId(fb) = r.app
+        r.status := "✔ default"                   ; system default is another ProgID of the same exe (.log -> txtfile)
     else if InStr("," UCPD_EXTS ",", "," r.ext ",")
         r.status := "✘ protected"
     else if r.tried
@@ -506,6 +508,12 @@ LoadSystem() {
             exe := ExeFromCommand(RegRead(sub "\shell\open\command", "", ""))
             if exe = ""                                ; e.g. vlc.exe: no command, but App Paths knows it
                 exe := ExeFromAppPaths(exeName)
+            if exe = ""                                ; e.g. mspaint.exe on Win10 LTSC: neither, but it is in System32
+                for dir in [A_WinDir "\System32\", A_WinDir "\"]
+                    if FileExist(dir exeName) {
+                        exe := dir exeName
+                        break
+                    }
             name := AppName(RegRead(sub, "FriendlyAppName", ""), &hint)
             if InStr(name, " (not installed)")
                 continue
@@ -600,8 +608,15 @@ LoadSystem() {
             if file = "" || InStr(file, "%1")
                 file := a.exe, idx := 0
             r.icon := file, r.idx := idx
-            if !KeyExists("HKCR\" pid)
-                r.err := "ProgID not registered"
+            ; missing ProgID is an error only if the extension does not open with this app anyway
+            ; (clean Win10: Notepad declares .log -> "logfile", which does not exist, but .log -> txtfile -> notepad.exe)
+            if !KeyExists("HKCR\" pid) {
+                cur := RegRead(USERCHOICE ext "\UserChoice", "ProgId", "")
+                if cur = ""
+                    cur := RegRead("HKCR\" ext, "", "")
+                if !(a.exe != "" && cur != "" && ExeOfProgId(cur) = a.exe)
+                    r.err := "ProgID not registered"
+            }
             rows.Push(r)
         }
     }
@@ -847,10 +862,10 @@ FindFta() {
 
 SetFta(p) {
     global FtaPath := p
-    ver := ""
-    if p != ""
-        try ver := FileGetVersion(p)
-    EdFta.Value := p = "" ? "SetUserFTA.exe not found - press Download" : p (ver != "" ? "  (" ver ")" : "")
+    ver := p != "" ? ShortVersion(p) : ""
+    EdFta.Value := p = "" ? "SetUserFTA.exe not found - press Download" : p
+    ; found: the disabled button shows the version instead of "Download"
+    BtnDl.Text := ver != "" ? "v" ver : "Download"
     BtnDl.Enabled := p = ""
     UpdateSB()
 }
