@@ -21,10 +21,10 @@
     SetUserFTA.exe is looked up in PATH, next to the script and in TEMP;
     "Download" gets it from setuserfta.com into TEMP.
 
-    NOTE: .pdf (and http/https protocols) cannot be set this way.
-    Since 2024 Windows protects them with the UCPD.sys driver: only
-    Microsoft-signed programs may write their UserChoice. All other
-    extensions are not affected.
+    NOTE: .pdf (and http/https protocols) cannot be set this way where the
+    UCPD.sys driver is active (Windows updates since 2024, not on every build):
+    only Microsoft-signed programs may write their UserChoice. Rows are marked
+    "protected" only if the UCPD service is present and not disabled.
 */
 
 #Requires AutoHotkey v2.0
@@ -325,7 +325,7 @@ EvalStatus(r) {
         r.status := "✔ default"
     else if r.current = "" && fb != "" && r.app != "" && ExeOfProgId(fb) = r.app
         r.status := "✔ default"                   ; system default is another ProgID of the same exe (.log -> txtfile)
-    else if InStr("," UCPD_EXTS ",", "," r.ext ",")
+    else if InStr("," UCPD_EXTS ",", "," r.ext ",") && UcpdActive()
         r.status := "✘ protected"
     else if r.tried
         r.status := "✘ not applied by SetUserFTA"
@@ -334,6 +334,14 @@ EvalStatus(r) {
     r.bad := SubStr(r.status, 1, 1) = "✘"
     r.ok  := SubStr(r.status, 1, 1) = "✔"
     r.color := r.bad ? CLR_RED_BK : ""
+}
+
+; UCPD.sys (User Choice Protection Driver) is installed and not disabled (Start 4 = disabled)
+UcpdActive() {
+    static active := ""
+    if active = ""
+        active := RegRead("HKLM\SYSTEM\CurrentControlSet\Services\UCPD", "Start", 4) != 4
+    return active
 }
 
 ; Re-reads Current ProgID / Status of all rows; resetTried - extensions whose "tried" mark is cleared
@@ -1092,7 +1100,7 @@ ExportRows(*) {
 WriteExport(file) {
     flt := Trim(FilterEd.Value)
     head := "# DefaultApps export " FormatTime(, "yyyy-MM-dd HH:mm") " | " (V.kind = "csv" ? CsvPath : "System apps")
-        . " | Windows " A_OSVersion " | computer: " A_ComputerName " | user: " A_UserName
+        . " | Windows " A_OSVersion " | UCPD: " (UcpdActive() ? "on" : "off") " | computer: " A_ComputerName " | user: " A_UserName
         . (flt != "" ? " | filter: " flt : "") " | " V.rows.Length " of " V.all.Length " rows`r`n"
     try {
         try FileDelete(file)
