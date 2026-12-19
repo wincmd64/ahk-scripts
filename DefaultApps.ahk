@@ -12,6 +12,7 @@
     CSV          File > Open CSV (or a csv passed as the first argument): portable apps,
                  grouped by exe. For each line a ProgID "<exe name>_<ext>" is registered
                  in HKCU\Software\Classes.
+                 Paths may be relative to the csv folder (IrfanView\i_view64.exe) or use %VARS%.
 
     Command line:
       DefaultApps.exe <file.csv>             open a csv
@@ -385,6 +386,8 @@ LoadCsv(path) {
         return
     }
 
+    SplitPath(path, , &csvDir)            ; relative paths in the csv are relative to its folder
+
     ; Groups are keyed by application path (case-insensitive), in order of first appearance
     rows := [], groups := [], groupIds := Map(), groupIds.CaseSense := false
     firstLine := Map(), firstLine.CaseSense := false     ; ext -> csv line of its first occurrence
@@ -397,9 +400,9 @@ LoadCsv(path) {
             continue
 
         r := NewRow()
-        r.app  := f[1]
+        r.app  := CsvPath2Abs(f[1], csvDir)
         r.ext  := f.Length >= 2 ? LTrim(f[2], ".") : ""
-        r.icon := f.Length >= 3 && f[3] != "" ? f[3] : r.app
+        r.icon := f.Length >= 3 && f[3] != "" ? CsvPath2Abs(f[3], csvDir) : r.app
         r.idx  := f.Length >= 4 && f[4] != "" ? f[4] : "0"
         if r.app = "" || r.ext = ""
             r.err := "invalid line"
@@ -744,6 +747,20 @@ ExeFromAppPaths(exeName) {
             return exe
     }
     return ""
+}
+
+; csv path -> absolute: %VARS% expanded, relative paths (IrfanView\i_view64.exe, ..\x.exe)
+; resolved against the csv folder; absolute and UNC paths are kept as they are
+CsvPath2Abs(p, baseDir) {
+    p := ExpandEnv(Trim(p, " `""))
+    if p = "" || p ~= "^([A-Za-z]:[\\/]|\\\\)"
+        return p
+    if !InStr(p, "\") && !FileExist(baseDir "\" p) && FileExist(A_WinDir "\System32\" p)
+        return A_WinDir "\System32\" p    ; bare system file, e.g. an icon from imageres.dll
+    p := baseDir "\" LTrim(p, "\/")
+    buf := Buffer(65536)                   ; normalize ".\" and "..\"
+    n := DllCall("GetFullPathNameW", "Str", p, "UInt", 32768, "Ptr", buf, "Ptr", 0, "UInt")
+    return n && n < 32768 ? StrGet(buf) : p
 }
 
 ExpandEnv(s) {
