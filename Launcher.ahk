@@ -14,6 +14,8 @@ In the menu:
   Middle click             reveal the item (new tab in Total Commander with the cursor on it, or Explorer)
   Right click              show the item's Properties
   Delete                   move to recycle bin
+  Type text                filter: searches all subfolders, every word must match (name or folder);
+                           Backspace erases, Esc closes, Enter runs the first match
 */
 
 #Requires AutoHotkey v2.0
@@ -33,7 +35,8 @@ if A_Args.Length
     Folder := ExpandEnv(A_Args[1])
 
 menus   := Map()                        ; HMENU -> {menu, dir, names, loaded} for the root menu and its submenus
-pending := ""                           ; [info, index, "R"|"M"] set by the menu hook
+pending := ""                           ; [info, index, "R"|"M"|"D"|"E"|"Q"] set by the menu hook
+query   := ""                           ; text typed while the menu is open (the filter), set by the menu hook
 
 hookCb := CallbackCreate(MenuMsgFilter, "F", 3)
 OnMessage(0x0117, InitPopup)            ; WM_INITMENUPOPUP: a submenu is about to open
@@ -61,20 +64,42 @@ if TaskbarDblClick
     Hotkey("~LButton", TaskbarClick)
 
 ShowMenu() {
-    global menus, pending, Folder, hookCb
-    menus := Map()
-    root := {menu: Menu(), dir: RTrim(Folder, "\"), names: [], loaded: false}
-    FillMenu(root)
+    global menus, pending, Folder, hookCb, query, firstPos
+    query := ""
+    index := ""                       ; all files for the filter, built on the first typed character
+    CoordMode("Menu", "Screen")
+    ClampToWorkArea(&x, &y)
+    hidden := DetectHiddenWindows(true)  ; take keyboard focus, or typing after a taskbar double-click is lost
+    try WinActivate(A_ScriptHwnd)
+    DetectHiddenWindows(hidden)
+    Loop {                              ; again after every typed character: the menu is rebuilt filtered
+        menus := Map()
+        if query = "" {
+            root := {menu: Menu(), dir: RTrim(Folder, "\"), names: [], loaded: false, off: 0}
+            FillMenu(root)
+        } else {
+            if !IsObject(index)
+                index := BuildIndex()
+            root := FillSearch(index, query)
+        }
 
-    pending := ""
-    hHook := DllCall("SetWindowsHookExW", "int", -1, "ptr", hookCb, "ptr", 0
-        , "uint", DllCall("GetCurrentThreadId"), "ptr")    ; WH_MSGFILTER
-    try {
-        CoordMode("Menu", "Screen")
-        ClampToWorkArea(&x, &y)
-        root.menu.Show(x, y)
-    } finally
-        DllCall("UnhookWindowsHookEx", "ptr", hHook)
+        pending := ""
+        hHook := DllCall("SetWindowsHookExW", "int", -1, "ptr", hookCb, "ptr", 0
+            , "uint", DllCall("GetCurrentThreadId"), "ptr")    ; WH_MSGFILTER
+        try {
+            if query != "" && root.names.Length {
+                firstPos := root.off
+                DllCall("SetTimer", "ptr", A_ScriptHwnd, "uptr", 0x4C41, "uint", 20, "ptr", 0)   ; caught in MenuMsgFilter
+            }
+            root.menu.Show(x, y)
+        } finally {
+            DllCall("UnhookWindowsHookEx", "ptr", hHook)
+            DllCall("KillTimer", "ptr", A_ScriptHwnd, "uptr", 0x4C41)
+        }
+
+        if !(pending && pending[3] = "Q")
+            break
+    }
 
     if pending {
         info := pending[1]
@@ -82,6 +107,7 @@ ShowMenu() {
         switch pending[3] {
             case "R": ShowProperties(path)
             case "D": DeleteItem(path)
+            case "E": RunPath(path, GetKeyState("Shift"))
             default:  Reveal(path)
         }
     }
@@ -125,7 +151,7 @@ FillMenu(info) {
             if InStr(FileExist(full), "D") {
                 sub := Menu()
                 sub.Add("...", (*) => 0)        ; placeholder, removed by InitPopup
-                menus[sub.Handle] := {menu: sub, dir: full, names: [], loaded: false}
+                menus[sub.Handle] := {menu: sub, dir: full, names: [], loaded: false, off: 0}
                 m.Add(label, sub)
             } else
                 m.Add(label, RunItem.Bind(full))
@@ -140,6 +166,93 @@ FillMenu(info) {
         }
     }
     menus[m.Handle] := info
+}
+
+; All files below Folder as relative paths (hidden ones skipped, like in the menu)
+BuildIndex() {
+    global Folder
+    list := []
+    CollectFiles(RTrim(Folder, "\"), "", list)
+    return list
+}
+
+CollectFiles(dir, rel, list) {
+    subs := []
+    Loop Files, dir "\*", "FD" {
+        if InStr(A_LoopFileAttrib, "H")
+            continue
+        if InStr(A_LoopFileAttrib, "D")
+            subs.Push(A_LoopFileName)
+        else
+            list.Push(rel A_LoopFileName)
+    }
+    for d in subs
+        CollectFiles(dir "\" d, rel d "\", list)
+}
+
+; Flat menu of the files whose name or folder contains every word of q; names starting with the first word go first.
+; The first two items are the "Search:" line and a separator, so the results start at position info.off.
+FillSearch(index, q) {
+    global menus, Folder, MaxItems
+    words := StrSplit(q, " ")
+    first := ""
+    for w in words
+        if w != "" {
+            first := w
+            break
+        }
+
+    hits := ""
+    for rel in index {
+        SplitPath(rel, &name)
+        hay := RegExReplace(rel, "\.[^.\\]*$")      ; without the extension
+        ok := true
+        for w in words {
+            if w != "" && !InStr(hay, w) {
+                ok := false
+                break
+            }
+        }
+        if ok
+            hits .= (first != "" && InStr(name, first) = 1 ? 0 : 1) "|" name "|" rel "`n"
+    }
+    names := []
+    if hits != "" {
+        for line in StrSplit(Sort(RTrim(hits, "`n")), "`n")
+            names.Push(StrSplit(line, "|", , 3)[3])
+    }
+    total := names.Length
+    if MaxItems > 0 && total > MaxItems
+        names.RemoveAt(MaxItems + 1, total - MaxItems)
+
+    m := Menu()
+    dir := RTrim(Folder, "\")
+    head := "Search: " StrReplace(q, "&", "&&")
+    if names.Length = 0 {
+        m.Add(head "  (no matches)", (*) => 0)
+        info := {menu: m, dir: dir, names: names, loaded: true, off: 1}
+    } else {
+        m.Add(head, (*) => 0)
+        m.Add()
+        for rel in names {
+            full := dir "\" rel
+            SplitPath(rel, &name, &sub)
+            ; the folder goes after a tab (right-aligned), which also keeps equal names from different folders apart
+            label := StrReplace(name, "&", "&&") . (sub != "" ? "`t" StrReplace(sub, "&", "&&") : "")
+            m.Add(label, RunItem.Bind(full))
+            SetItemIcon(m, label, full)
+        }
+        more := total - names.Length
+        if more > 0 {
+            moreLabel := "(+" more " more, keep typing)"
+            m.Add()
+            m.Add(moreLabel, (*) => 0)
+            m.Disable(moreLabel)
+        }
+        info := {menu: m, dir: dir, names: names, loaded: true, off: 2}
+    }
+    menus[m.Handle] := info
+    return info
 }
 
 ; Fills a submenu right before it is shown
@@ -169,12 +282,39 @@ ClampToWorkArea(&x, &y) {
     }
 }
 
-; Catches RMB/MMB/Delete inside the popup menu (native menus only report LMB)
+; Catches RMB/MMB/Delete and typed text inside the popup menu (native menus only report LMB)
 MenuMsgFilter(code, wParam, lParam) {
-    global pending, menus
+    global pending, menus, query, firstPos
     if code = 2 {                       ; MSGF_MENU
         msg := NumGet(lParam, A_PtrSize, "uint")
-        if msg = 0x0100 && NumGet(lParam, 2 * A_PtrSize, "uptr") = 0x2E {   ; WM_KEYDOWN, VK_DELETE
+        key := NumGet(lParam, 2 * A_PtrSize, "uptr")
+        if msg = 0x0113 && key = 0x4C41 {   ; WM_TIMER from ShowMenu: the menu is up, highlight the first result
+            DllCall("KillTimer", "ptr", A_ScriptHwnd, "uptr", 0x4C41)
+            if hMenuWnd := DllCall("FindWindowW", "str", "#32768", "ptr", 0, "ptr")
+                DllCall("PostMessageW", "ptr", hMenuWnd, "uint", 0x01E5, "ptr", firstPos, "ptr", 0)   ; MN_SELECTITEM
+        }
+        if msg = 0x0100 && key = 0x0D && query != "" && !HotItem() {   ; Enter with no result highlighted: run the first one
+            for hMenu, info in menus
+                if info.names.Length {
+                    pending := [info, 0, "E"]
+                    DllCall("EndMenu")
+                    return 1
+                }
+        }
+        ; Typed text goes to the filter (a space only after the first character, before that it keeps its menu meaning)
+        if msg = 0x0102 && key >= 32 && key != 127 && !(key = 32 && query = "") {   ; WM_CHAR
+            query .= Chr(key)
+            pending := [0, 0, "Q"]
+            DllCall("EndMenu")
+            return 1
+        }
+        if msg = 0x0100 && query != "" && (key = 8 || key = 32) {   ; WM_KEYDOWN: Backspace / Space while filtering
+            query := key = 8 ? SubStr(query, 1, -1) : query " "
+            pending := [0, 0, "Q"]
+            DllCall("EndMenu")
+            return 1
+        }
+        if msg = 0x0100 && key = 0x2E {   ; WM_KEYDOWN, VK_DELETE
             if hot := HotItem() {
                 pending := [hot[1], hot[2], "D"]
                 DllCall("EndMenu")
@@ -185,8 +325,8 @@ MenuMsgFilter(code, wParam, lParam) {
             pt := NumGet(lParam, 4 * A_PtrSize + 4, "int64")
             for hMenu, info in menus {      ; the root menu or any opened submenu
                 idx := DllCall("MenuItemFromPoint", "ptr", A_ScriptHwnd, "ptr", hMenu, "int64", pt, "int")
-                if idx >= 0 && idx < info.names.Length {
-                    pending := [info, idx, msg = 0x0205 ? "R" : "M"]
+                if idx >= info.off && idx < info.off + info.names.Length {
+                    pending := [info, idx - info.off, msg = 0x0205 ? "R" : "M"]
                     DllCall("EndMenu")
                     return 1
                 }
@@ -203,7 +343,7 @@ HotItem() {
     best := ""
     for hMenu, info in menus {
         Loop info.names.Length {
-            st := DllCall("GetMenuState", "ptr", hMenu, "uint", A_Index - 1, "uint", 0x400, "uint")   ; MF_BYPOSITION
+            st := DllCall("GetMenuState", "ptr", hMenu, "uint", A_Index - 1 + info.off, "uint", 0x400, "uint")   ; MF_BYPOSITION
             if st = 0xFFFFFFFF || !(st & 0x80)      ; error / not MF_HILITE
                 continue
             if !best || StrLen(info.dir) > StrLen(best[1].dir)
@@ -356,7 +496,7 @@ ResolveIcon(&file, &num) {
         file := "shell32.dll", num := 4
         return
     }
-    if RegExMatch(file, "i)\.(exe|dll|ico|icl|cpl|ocx|scr|bmp|png|jpe?g|gif)$")
+    if RegExMatch(file, "i)\.(exe|dll|ico|icl|cpl|ocx|scr)$")
         return
     if RegExMatch(file, "i)\.msc$") && FileExist(file) {
         if RegExMatch(FileRead(file, "m8192"), '<Icon Index="(\d+)" File="([^"]+)"', &m)
@@ -378,6 +518,8 @@ ResolveIcon(&file, &num) {
         }
     }
     file := "shell32.dll", num := 1                         ; generic file icon
+    if RegExMatch(ext, "i)^(bmp|png|jpe?g|gif)$")           ; usually no DefaultIcon (Store apps): picture icon
+        file := "imageres.dll", num := -72
 }
 
 ; Icon set in the shortcut, otherwise the icon of its target
