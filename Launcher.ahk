@@ -27,6 +27,8 @@ ShowHotkey      := "#z"                 ; hotkey to show the menu (# = Win)
 TaskbarDblClick := 1                    ; 1 = double-click on empty taskbar space shows the menu
 DarkMenu        := "auto"               ; "auto" = follow the Windows app theme, 1 = dark, 0 = light
 MaxItems        := 50                  ; max menu entries, the rest is cut off (0 = no limit)
+ShowHidden      := 0                    ; 1 = show hidden files and folders
+Exclude         := "desktop.ini|Thumbs.db"   ; names never shown, separated by |, * and ? allowed (e.g. "*.tmp")
 Debug           := 0                    ; 1 = message box with taskbar element info on every taskbar click (also copied to the clipboard)
 ; =========================
 
@@ -121,7 +123,7 @@ FillMenu(info) {
 
     dirs := "", files := ""
     Loop Files, dir "\*", "FD" {
-        if InStr(A_LoopFileAttrib, "H")
+        if IsSkipped(A_LoopFileName, A_LoopFileAttrib)
             continue
         if InStr(A_LoopFileAttrib, "D")
             dirs .= A_LoopFileName "`n"
@@ -179,7 +181,7 @@ BuildIndex() {
 CollectFiles(dir, rel, list) {
     subs := []
     Loop Files, dir "\*", "FD" {
-        if InStr(A_LoopFileAttrib, "H")
+        if IsSkipped(A_LoopFileName, A_LoopFileAttrib)
             continue
         if InStr(A_LoopFileAttrib, "D")
             subs.Push(A_LoopFileName)
@@ -253,6 +255,22 @@ FillSearch(index, q) {
     }
     menus[m.Handle] := info
     return info
+}
+
+; True for items hidden by the ShowHidden / Exclude settings (files and folders)
+IsSkipped(name, attrib) {
+    global ShowHidden, Exclude
+    if !ShowHidden && InStr(attrib, "H")
+        return true
+    for mask in StrSplit(Exclude, "|", " ") {
+        if mask = ""
+            continue
+        re := RegExReplace(mask, "[\\.^$+()\[\]{}]", "\$0")            ; escape regex characters
+        re := StrReplace(StrReplace(re, "*", ".*"), "?", ".")
+        if RegExMatch(name, "i)^" re "$")
+            return true
+    }
+    return false
 }
 
 ; Fills a submenu right before it is shown
@@ -482,56 +500,13 @@ Reveal(path) {
     }
 }
 
+; The same icon Explorer shows (exe, dll, shortcuts, folders, registered file types), without the shortcut arrow
 SetItemIcon(m, label, path) {
-    iconFile := path, iconNum := 1
-    if RegExMatch(path, "i)\.lnk$")
-        GetLnkIcon(path, &iconFile, &iconNum)
-    ResolveIcon(&iconFile, &iconNum)
-    try m.SetIcon(label, iconFile, iconNum)
-}
-
-; Files without an icon of their own: .msc keeps it inside its XML, others use the icon of their file type
-ResolveIcon(&file, &num) {
-    if DirExist(file) {                                     ; folder, or a shortcut to a folder
-        file := "shell32.dll", num := 4
-        return
-    }
-    if RegExMatch(file, "i)\.(exe|dll|ico|icl|cpl|ocx|scr)$")
-        return
-    if RegExMatch(file, "i)\.msc$") && FileExist(file) {
-        if RegExMatch(FileRead(file, "m8192"), '<Icon Index="(\d+)" File="([^"]+)"', &m)
-            file := ExpandEnv(m[2]), num := m[1] + 1
-        return
-    }
-    ; Icon registered for the file type, like Explorer does (.vbs, .ps1, .md ...)
-    SplitPath(file, , , &ext)
-    ids := []
-    try ids.Push(RegRead("HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\." ext "\UserChoice", "ProgId"))
-    try ids.Push(RegRead("HKCR\." ext))
-    for id in ids {
-        def := ""
-        try def := RegRead("HKCR\" id "\DefaultIcon")
-        if !InStr(def, "%1") && RegExMatch(def, '^\s*"?([^"]+?)"?(?:\s*,\s*(-?\d+))?\s*$', &m) {
-            idx := m[2] = "" ? 0 : m[2]
-            file := ExpandEnv(m[1]), num := idx >= 0 ? idx + 1 : idx
-            return
-        }
-    }
-    file := "shell32.dll", num := 1                         ; generic file icon
-    if RegExMatch(ext, "i)^(bmp|png|jpe?g|gif)$")           ; usually no DefaultIcon (Store apps): picture icon
-        file := "imageres.dll", num := -72
-}
-
-; Icon set in the shortcut, otherwise the icon of its target
-GetLnkIcon(lnk, &file, &num) {
-    file := lnk, num := 1
-    try {
-        FileGetShortcut(lnk, &target, , , , &ic, &icn)
-        if ic != ""
-            file := ExpandEnv(ic), num := icn || 1
-        else if target != ""
-            file := target
-    }
+    static size := A_PtrSize + 688                      ; SHFILEINFOW
+    info := Buffer(size, 0)
+    if DllCall("shell32\SHGetFileInfoW", "str", path, "uint", 0, "ptr", info, "uint", size
+        , "uint", 0x101, "uptr")                        ; SHGFI_ICON | SHGFI_SMALLICON
+        try m.SetIcon(label, "HICON:" NumGet(info, 0, "ptr"))   ; the menu takes ownership of the icon
 }
 
 ExpandEnv(s) {
