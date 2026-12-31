@@ -15,7 +15,7 @@ In the menu:
   Right click              show the item's Properties
   Delete                   move to recycle bin
   Mouse wheel              move up / down (scrolls long menus)
-  Type text                filter: searches all subfolders, every word must match (name or folder);
+  Type text                filter: searches files and folders in all subfolders, every word must match (name or path);
                            Backspace erases, Esc closes, Enter runs the first match
 */
 
@@ -24,6 +24,7 @@ In the menu:
 
 ; ===== User settings =====
 Folder          := ExpandEnv("%AppData%\Microsoft\Windows\Start Menu\Programs") ; <------------------------- folder with shortcuts
+ExtraFolder     := DownloadsDir()       ; one more folder: submenu below a separator, searched too ("" = none)
 ShowHotkey      := "#z"                 ; hotkey to show the menu (# = Win)
 TaskbarDblClick := 1                    ; 1 = double-click on empty taskbar space shows the menu
 DarkMenu        := "auto"               ; "auto" = follow the Windows app theme, 1 = dark, 0 = light
@@ -31,6 +32,7 @@ MaxHeight       := 50                   ; max menu height, % of the screen; scro
 MaxLength       := 60                   ; longer names are shortened with "…" in the middle (0 = no limit)
 SearchMax       := 20                   ; max results shown while filtering (0 = no limit)
 SearchTime      := 1000                 ; max ms to collect files for the filter (0 = no limit)
+ConfirmDelete   := 1                    ; Delete key asks first: 1 = for folders, 2 = for everything, 0 = as Windows does
 ShowHidden      := 0                    ; 1 = show hidden files and folders
 Exclude         := "desktop.ini|Thumbs.db"   ; names never shown, separated by |, * and ? allowed (e.g. "*.tmp")
 Debug           := 0                    ; 1 = message box with taskbar element info on every taskbar click (also copied to the clipboard)
@@ -77,14 +79,16 @@ ShowMenu() {
     index := ""                       ; all files for the filter, built on the first typed character
     CoordMode("Menu", "Screen")
     ClampToWorkArea(&x, &y)
-    hidden := DetectHiddenWindows(true)  ; take keyboard focus, or typing after a taskbar double-click is lost
-    try WinActivate(A_ScriptHwnd)
-    DetectHiddenWindows(hidden)
+    ; Take keyboard focus, or typing after a taskbar double-click is lost. Not WinActivate: it would restore and
+    ; show the script's main window. The dummy key lets Windows accept the focus change
+    Send("{Blind}{vkE8}")
+    DllCall("SetForegroundWindow", "ptr", A_ScriptHwnd)
     Loop {                              ; again after every typed character: the menu is rebuilt filtered
         menus := Map()
         if query = "" {
-            root := {menu: Menu(), dir: RTrim(Folder, "\"), names: [], loaded: false, off: 0}
+            root := {menu: Menu(), dir: RTrim(Folder, "\"), names: [], loaded: false, off: 0, depth: 0}
             FillMenu(root)
+            AddExtraFolder(root)
         } else {
             if !IsObject(index)
                 index := BuildIndex()
@@ -114,7 +118,8 @@ ShowMenu() {
 
     if pending {
         info := pending[1]
-        path := info.dir "\" info.names[pending[2] + 1]
+        name := info.names[pending[2] + 1]
+        path := info.dir = "" ? name : info.dir "\" name     ; search results are full paths
         switch pending[3] {
             case "R": ShowProperties(path)
             case "D": DeleteItem(path)
@@ -122,6 +127,21 @@ ShowMenu() {
             default:  Reveal(path)
         }
     }
+}
+
+; Appends ExtraFolder to the root menu as a submenu
+AddExtraFolder(root) {
+    global menus, ExtraFolder
+    if ExtraFolder = "" || !DirExist(ExtraFolder)
+        return
+    sub := Menu()
+    sub.Add("...", (*) => 0)            ; placeholder, removed by InitPopup
+    menus[sub.Handle] := {menu: sub, dir: RTrim(ExtraFolder, "\"), names: [], loaded: false, off: 0, depth: 1}
+    SplitPath(RTrim(ExtraFolder, "\"), &name)
+    label := StrReplace(name = "" ? ExtraFolder : name, "&", "&&")
+    root.menu.Add()
+    root.menu.Add(label, sub)
+    SetItemIcon(root.menu, label, ExtraFolder)
 }
 
 ; Reads info.dir and fills info.menu. Real subfolders get a submenu that is filled only when it opens.
@@ -161,7 +181,7 @@ FillMenu(info) {
             if InStr(FileExist(full), "D") {
                 sub := Menu()
                 sub.Add("...", (*) => 0)        ; placeholder, removed by InitPopup
-                menus[sub.Handle] := {menu: sub, dir: full, names: [], loaded: false, off: 0}
+                menus[sub.Handle] := {menu: sub, dir: full, names: [], loaded: false, off: 0, depth: info.depth + 1}
                 m.Add(label, sub)
             } else
                 m.Add(label, RunItem.Bind(full))
@@ -172,38 +192,51 @@ FillMenu(info) {
     menus[m.Handle] := info
 }
 
-; All files below Folder as relative paths (hidden ones skipped, like in the menu). Folders are read level by
-; level, so when SearchTime runs out only the deepest ones are missing and list.partial is set
+; Files and folders for the filter: Folder first, then ExtraFolder, as {rel, full, extra, isDir} (hidden ones skipped, like in the
+; menu). Both share SearchTime; when it runs out, list.partial is set
 BuildIndex() {
-    global Folder, SearchTime
-    root := RTrim(Folder, "\")
+    global Folder, ExtraFolder
+    main := RTrim(Folder, "\"), extra := RTrim(ExtraFolder, "\")
     list := []
     list.partial := false
-    queue := [""]                       ; folders still to read, relative to root ("" or "sub\")
     start := A_TickCount
+    ScanFolder(list, main, "", 0, "", start)
+    ; an ExtraFolder inside Folder is already listed; a Folder inside ExtraFolder is skipped there
+    if extra != "" && InStr(extra "\", main "\") != 1 {
+        SplitPath(extra, &name)
+        ScanFolder(list, extra, name = "" ? extra "\" : name "\", 1, main, start)
+    }
+    return list
+}
+
+; Adds the files below root level by level, so a time out loses only the deepest ones
+ScanFolder(list, root, shown, isExtra, skipDir, start) {
+    global SearchTime
+    queue := [""]                       ; folders still to read, relative to root ("" or "sub\")
     i := 0
     while ++i <= queue.Length {
         rel := queue[i]
         Loop Files, root "\" rel "*", "FD" {
             if SearchTime > 0 && A_TickCount - start > SearchTime {
                 list.partial := true
-                return list
+                return
             }
             if IsSkipped(A_LoopFileName, A_LoopFileAttrib)
                 continue
-            if InStr(A_LoopFileAttrib, "D")
+            isDir := InStr(A_LoopFileAttrib, "D") > 0
+            full := root "\" rel A_LoopFileName
+            list.Push({rel: shown rel A_LoopFileName, full: full, extra: isExtra, isDir: isDir})
+            if isDir && full != skipDir
                 queue.Push(rel A_LoopFileName "\")
-            else
-                list.Push(rel A_LoopFileName)
         }
     }
-    return list
 }
 
-; Flat menu of the files whose name or folder contains every word of q; names starting with the first word go first.
+; Flat menu of the files whose name or folder contains every word of q. Results from Folder go before ExtraFolder,
+; then names starting with the first word, then folders before files.
 ; The first two items are the "Search:" line and a separator, so the results start at position info.off.
 FillSearch(index, q) {
-    global menus, Folder, SearchMax
+    global menus, SearchMax
     words := StrSplit(q, " ")
     first := ""
     for w in words
@@ -213,9 +246,9 @@ FillSearch(index, q) {
         }
 
     hits := ""
-    for rel in index {
-        SplitPath(rel, &name)
-        hay := RegExReplace(rel, "\.[^.\\]*$")      ; without the extension
+    for i, file in index {
+        SplitPath(file.rel, &name)
+        hay := file.isDir ? file.rel : RegExReplace(file.rel, "\.[^.\\]*$")      ; files without the extension
         ok := true
         for w in words {
             if w != "" && !InStr(hay, w) {
@@ -224,31 +257,32 @@ FillSearch(index, q) {
             }
         }
         if ok
-            hits .= (first != "" && InStr(name, first) = 1 ? 0 : 1) "|" name "|" rel "`n"
+            hits .= file.extra . (first != "" && InStr(name, first) = 1 ? 0 : 1) . (file.isDir ? 0 : 1) "|" name "|" i "`n"
     }
     names := []
     if hits != "" {
         for line in StrSplit(Sort(RTrim(hits, "`n")), "`n")
-            names.Push(StrSplit(line, "|", , 3)[3])
+            names.Push(index[Integer(StrSplit(line, "|")[3])])
     }
     total := names.Length
     if SearchMax > 0 && total > SearchMax
         names.RemoveAt(SearchMax + 1, total - SearchMax)
 
     m := Menu()
-    dir := RTrim(Folder, "\")
+    paths := []                         ; full paths of the results, in menu order
     head := "Search: " StrReplace(q, "&", "&&") . (index.partial ? "  (partial)" : "")
     if names.Length = 0 {
         m.Add(head "  (no matches)", (*) => 0)
-        info := {menu: m, dir: dir, names: names, loaded: true, off: 1}
+        info := {menu: m, dir: "", names: paths, loaded: true, off: 1, depth: 0}
     } else {
         m.Add(head, (*) => 0)
         m.Add()
         used := Map()
         used.CaseSense := false
-        for rel in names {
-            full := dir "\" rel
-            SplitPath(rel, &name, &sub)
+        for file in names {
+            full := file.full
+            paths.Push(full)
+            SplitPath(file.rel, &name, &sub)
             ; the folder goes after a tab (right-aligned), which also keeps equal names from different folders apart
             label := StrReplace(Shorten(name), "&", "&&") . (sub != "" ? "`t" StrReplace(Shorten(sub), "&", "&&") : "")
             label := UniqueLabel(label, used)
@@ -261,7 +295,7 @@ FillSearch(index, q) {
             m.Add(moreLabel, (*) => 0)
             m.Disable(moreLabel)
         }
-        info := {menu: m, dir: dir, names: names, loaded: true, off: 2}
+        info := {menu: m, dir: "", names: paths, loaded: true, off: 2, depth: 0}
     }
     LimitHeight(m)
     menus[m.Handle] := info
@@ -396,13 +430,47 @@ MenuMsgFilter(code, wParam, lParam) {
 
 ; Native menus ignore the mouse wheel: while the menu is open, turn it into Up/Down key presses
 WheelHook(code, wParam, lParam) {
+    static closed := 0
     if code >= 0 && wParam = 0x020A {                   ; WM_MOUSEWHEEL
+        ; Keys go to the deepest open submenu, so first close the ones opened from the menu under the mouse
+        ; (not twice in a row: the windows may still be there until the posted keys are processed)
+        if A_TickCount - closed > 100 {
+            Loop SubmenusBelow(NumGet(lParam, 0, "int64")) {
+                PostKey(0x25)                           ; VK_LEFT
+                closed := A_TickCount
+            }
+        }
         vk := NumGet(lParam, 10, "short") < 0 ? 0x28 : 0x26     ; high word of mouseData: wheel delta
         Loop 3
-            DllCall("PostMessageW", "ptr", A_ScriptHwnd, "uint", 0x0100, "ptr", vk, "ptr", 0)   ; WM_KEYDOWN
+            PostKey(vk)
         return 1
     }
     return DllCall("CallNextHookEx", "ptr", 0, "int", code, "ptr", wParam, "ptr", lParam, "ptr")
+}
+
+PostKey(vk) {
+    DllCall("PostMessageW", "ptr", A_ScriptHwnd, "uint", 0x0100, "ptr", vk, "ptr", 0)   ; WM_KEYDOWN
+}
+
+; Number of open submenus below the menu at screen point pt (0 if there is no menu of ours there)
+SubmenusBelow(pt) {
+    global menus
+    hwnd := DllCall("WindowFromPoint", "int64", pt, "ptr")
+    if !hwnd || WinGetClass(hwnd) != "#32768"
+        return 0
+    hMenu := DllCall("SendMessageW", "ptr", hwnd, "uint", 0x01E1, "ptr", 0, "ptr", 0, "ptr")    ; MN_GETHMENU
+    if !menus.Has(hMenu)
+        return 0
+    depth := menus[hMenu].depth
+    n := 0, w := 0
+    while w := DllCall("FindWindowExW", "ptr", 0, "ptr", w, "str", "#32768", "ptr", 0, "ptr") {
+        if !DllCall("IsWindowVisible", "ptr", w)
+            continue
+        h := DllCall("SendMessageW", "ptr", w, "uint", 0x01E1, "ptr", 0, "ptr", 0, "ptr")
+        if menus.Has(h) && menus[h].depth > depth
+            n++
+    }
+    return n
 }
 
 ; Returns [info, index] of the highlighted item (mouse hover or keyboard), preferring the deepest
@@ -415,7 +483,7 @@ HotItem() {
             st := DllCall("GetMenuState", "ptr", hMenu, "uint", A_Index - 1 + info.off, "uint", 0x400, "uint")   ; MF_BYPOSITION
             if st = 0xFFFFFFFF || !(st & 0x80)      ; error / not MF_HILITE
                 continue
-            if !best || StrLen(info.dir) > StrLen(best[1].dir)
+            if !best || info.depth > best[1].depth
                 best := [info, A_Index - 1]
         }
     }
@@ -500,6 +568,10 @@ RunItem(path, *) {
 RunPath(path, admin := false) {
     if !FileExist(path)
         return
+    if DirExist(path) {                     ; a folder from the search results
+        OpenFolder(path)
+        return
+    }
     if RegExMatch(path, "i)\.lnk$") {       ; shortcut to a folder (also \\server\share): TC tab or Explorer
         target := ""
         try FileGetShortcut(path, &target)
@@ -534,10 +606,22 @@ ShowProperties(path) {
     try Run('properties "' path '"')
 }
 
-; Same confirmation dialog and Recycle Bin behavior as the Explorer context menu "Delete".
-; For a .lnk only the shortcut is deleted, not its target.
+; Recycle Bin. Windows 10+ does not ask by default, so ConfirmDelete adds our own question; otherwise it is
+; the Explorer "Delete" command. For a .lnk only the shortcut is deleted, not its target.
 DeleteItem(path) {
-    SplitPath(path, &name, &dir)
+    global ConfirmDelete
+    SplitPath(path, &name, &dir, , , &drive)
+    isDir := DirExist(path)
+    if ConfirmDelete = 2 || (ConfirmDelete = 1 && isDir) {
+        type := ""
+        try type := DriveGetType(drive "\")
+        noBin := SubStr(path, 1, 2) = "\\" || type = "Network" || type = "Removable"
+        text := (noBin ? "Delete PERMANENTLY (there is no Recycle Bin here)" : "Move to the Recycle Bin")
+            . (isDir ? " the folder with all its contents?" : " the file?") "`n`n" path
+        if MsgBox(text, "Launcher", "YesNo Icon! Default2 0x40000") = "Yes"
+            try FileRecycle(path)       ; never asks again
+        return
+    }
     try ComObject("Shell.Application").Namespace(dir).ParseName(name).InvokeVerb("delete")
 }
 
@@ -558,6 +642,13 @@ SetItemIcon(m, label, path) {
     if DllCall("shell32\SHGetFileInfoW", "str", path, "uint", 0, "ptr", info, "uint", size
         , "uint", 0x101, "uptr")                        ; SHGFI_ICON | SHGFI_SMALLICON
         try m.SetIcon(label, "HICON:" NumGet(info, 0, "ptr"))   ; the menu takes ownership of the icon
+}
+
+; The user's Downloads folder, also when it was moved
+DownloadsDir() {
+    try return ExpandEnv(RegRead("HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+        , "{374DE290-123F-4565-9164-39C4925E467B}"))
+    return EnvGet("USERPROFILE") "\Downloads"
 }
 
 ExpandEnv(s) {
