@@ -14,6 +14,7 @@ In the menu:
   Middle click             reveal the item (new tab in Total Commander with the cursor on it, or Explorer)
   Right click              show the item's Properties
   Delete                   move to recycle bin
+  Mouse wheel              move up / down (scrolls long menus)
   Type text                filter: searches all subfolders, every word must match (name or folder);
                            Backspace erases, Esc closes, Enter runs the first match
 */
@@ -26,7 +27,10 @@ Folder          := ExpandEnv("%AppData%\Microsoft\Windows\Start Menu\Programs") 
 ShowHotkey      := "#z"                 ; hotkey to show the menu (# = Win)
 TaskbarDblClick := 1                    ; 1 = double-click on empty taskbar space shows the menu
 DarkMenu        := "auto"               ; "auto" = follow the Windows app theme, 1 = dark, 0 = light
-MaxItems        := 50                  ; max menu entries, the rest is cut off (0 = no limit)
+MaxHeight       := 50                   ; max menu height, % of the screen; scroll arrows and wheel above it (0 = full)
+MaxLength       := 60                   ; longer names are shortened with "…" in the middle (0 = no limit)
+SearchMax       := 20                   ; max results shown while filtering (0 = no limit)
+SearchTime      := 1000                 ; max ms to collect files for the filter (0 = no limit)
 ShowHidden      := 0                    ; 1 = show hidden files and folders
 Exclude         := "desktop.ini|Thumbs.db"   ; names never shown, separated by |, * and ? allowed (e.g. "*.tmp")
 Debug           := 0                    ; 1 = message box with taskbar element info on every taskbar click (also copied to the clipboard)
@@ -37,10 +41,12 @@ if A_Args.Length
     Folder := ExpandEnv(A_Args[1])
 
 menus   := Map()                        ; HMENU -> {menu, dir, names, loaded} for the root menu and its submenus
+maxPx   := 0                            ; MaxHeight in pixels for the current monitor
 pending := ""                           ; [info, index, "R"|"M"|"D"|"E"|"Q"] set by the menu hook
 query   := ""                           ; text typed while the menu is open (the filter), set by the menu hook
 
 hookCb := CallbackCreate(MenuMsgFilter, "F", 3)
+wheelCb := CallbackCreate(WheelHook, "F", 3)
 OnMessage(0x0117, InitPopup)            ; WM_INITMENUPOPUP: a submenu is about to open
 
 ; Dark/light popup menus via the undocumented uxtheme API (Windows 10 1903+), ignored if unavailable
@@ -66,7 +72,7 @@ if TaskbarDblClick
     Hotkey("~LButton", TaskbarClick)
 
 ShowMenu() {
-    global menus, pending, Folder, hookCb, query, firstPos
+    global menus, pending, Folder, hookCb, wheelCb, query, firstPos
     query := ""
     index := ""                       ; all files for the filter, built on the first typed character
     CoordMode("Menu", "Screen")
@@ -88,6 +94,8 @@ ShowMenu() {
         pending := ""
         hHook := DllCall("SetWindowsHookExW", "int", -1, "ptr", hookCb, "ptr", 0
             , "uint", DllCall("GetCurrentThreadId"), "ptr")    ; WH_MSGFILTER
+        hWheel := DllCall("SetWindowsHookExW", "int", 14, "ptr", wheelCb
+            , "ptr", DllCall("GetModuleHandleW", "ptr", 0, "ptr"), "uint", 0, "ptr")   ; WH_MOUSE_LL
         try {
             if query != "" && root.names.Length {
                 firstPos := root.off
@@ -96,6 +104,7 @@ ShowMenu() {
             root.menu.Show(x, y)
         } finally {
             DllCall("UnhookWindowsHookEx", "ptr", hHook)
+            DllCall("UnhookWindowsHookEx", "ptr", hWheel)
             DllCall("KillTimer", "ptr", A_ScriptHwnd, "uptr", 0x4C41)
         }
 
@@ -117,7 +126,7 @@ ShowMenu() {
 
 ; Reads info.dir and fills info.menu. Real subfolders get a submenu that is filled only when it opens.
 FillMenu(info) {
-    global menus, MaxItems
+    global menus
     info.loaded := true
     dir := info.dir, m := info.menu
 
@@ -138,18 +147,17 @@ FillMenu(info) {
         for n in StrSplit(Sort(part), "`n")
             names.Push(n)
     }
-    total := names.Length
-    if MaxItems > 0 && total > MaxItems
-        names.RemoveAt(MaxItems + 1, total - MaxItems)
     info.names := names
 
     if names.Length = 0 {
         m.Add("(empty)", (*) => 0)
         m.Disable("(empty)")
     } else {
+        used := Map()
+        used.CaseSense := false
         for name in names {
             full := dir "\" name
-            label := StrReplace(name, "&", "&&")
+            label := UniqueLabel(StrReplace(Shorten(name), "&", "&&"), used)
             if InStr(FileExist(full), "D") {
                 sub := Menu()
                 sub.Add("...", (*) => 0)        ; placeholder, removed by InitPopup
@@ -159,43 +167,43 @@ FillMenu(info) {
                 m.Add(label, RunItem.Bind(full))
             SetItemIcon(m, label, full)
         }
-        more := total - names.Length
-        if more > 0 {
-            moreLabel := "(+" more " more not shown)"
-            m.Add()
-            m.Add(moreLabel, (*) => 0)
-            m.Disable(moreLabel)
-        }
     }
+    LimitHeight(m)
     menus[m.Handle] := info
 }
 
-; All files below Folder as relative paths (hidden ones skipped, like in the menu)
+; All files below Folder as relative paths (hidden ones skipped, like in the menu). Folders are read level by
+; level, so when SearchTime runs out only the deepest ones are missing and list.partial is set
 BuildIndex() {
-    global Folder
+    global Folder, SearchTime
+    root := RTrim(Folder, "\")
     list := []
-    CollectFiles(RTrim(Folder, "\"), "", list)
-    return list
-}
-
-CollectFiles(dir, rel, list) {
-    subs := []
-    Loop Files, dir "\*", "FD" {
-        if IsSkipped(A_LoopFileName, A_LoopFileAttrib)
-            continue
-        if InStr(A_LoopFileAttrib, "D")
-            subs.Push(A_LoopFileName)
-        else
-            list.Push(rel A_LoopFileName)
+    list.partial := false
+    queue := [""]                       ; folders still to read, relative to root ("" or "sub\")
+    start := A_TickCount
+    i := 0
+    while ++i <= queue.Length {
+        rel := queue[i]
+        Loop Files, root "\" rel "*", "FD" {
+            if SearchTime > 0 && A_TickCount - start > SearchTime {
+                list.partial := true
+                return list
+            }
+            if IsSkipped(A_LoopFileName, A_LoopFileAttrib)
+                continue
+            if InStr(A_LoopFileAttrib, "D")
+                queue.Push(rel A_LoopFileName "\")
+            else
+                list.Push(rel A_LoopFileName)
+        }
     }
-    for d in subs
-        CollectFiles(dir "\" d, rel d "\", list)
+    return list
 }
 
 ; Flat menu of the files whose name or folder contains every word of q; names starting with the first word go first.
 ; The first two items are the "Search:" line and a separator, so the results start at position info.off.
 FillSearch(index, q) {
-    global menus, Folder, MaxItems
+    global menus, Folder, SearchMax
     words := StrSplit(q, " ")
     first := ""
     for w in words
@@ -224,37 +232,58 @@ FillSearch(index, q) {
             names.Push(StrSplit(line, "|", , 3)[3])
     }
     total := names.Length
-    if MaxItems > 0 && total > MaxItems
-        names.RemoveAt(MaxItems + 1, total - MaxItems)
+    if SearchMax > 0 && total > SearchMax
+        names.RemoveAt(SearchMax + 1, total - SearchMax)
 
     m := Menu()
     dir := RTrim(Folder, "\")
-    head := "Search: " StrReplace(q, "&", "&&")
+    head := "Search: " StrReplace(q, "&", "&&") . (index.partial ? "  (partial)" : "")
     if names.Length = 0 {
         m.Add(head "  (no matches)", (*) => 0)
         info := {menu: m, dir: dir, names: names, loaded: true, off: 1}
     } else {
         m.Add(head, (*) => 0)
         m.Add()
+        used := Map()
+        used.CaseSense := false
         for rel in names {
             full := dir "\" rel
             SplitPath(rel, &name, &sub)
             ; the folder goes after a tab (right-aligned), which also keeps equal names from different folders apart
-            label := StrReplace(name, "&", "&&") . (sub != "" ? "`t" StrReplace(sub, "&", "&&") : "")
+            label := StrReplace(Shorten(name), "&", "&&") . (sub != "" ? "`t" StrReplace(Shorten(sub), "&", "&&") : "")
+            label := UniqueLabel(label, used)
             m.Add(label, RunItem.Bind(full))
             SetItemIcon(m, label, full)
         }
-        more := total - names.Length
-        if more > 0 {
-            moreLabel := "(+" more " more, keep typing)"
+        if total > names.Length {
+            moreLabel := "(+" total - names.Length " more, keep typing)"
             m.Add()
             m.Add(moreLabel, (*) => 0)
             m.Disable(moreLabel)
         }
         info := {menu: m, dir: dir, names: names, loaded: true, off: 2}
     }
+    LimitHeight(m)
     menus[m.Handle] := info
     return info
+}
+
+; Cuts the middle of a long name, keeping its end (extension)
+Shorten(text) {
+    global MaxLength
+    if MaxLength <= 0 || StrLen(text) <= MaxLength
+        return text
+    tail := Min(12, MaxLength // 3)
+    return SubStr(text, 1, MaxLength - tail - 1) "…" SubStr(text, StrLen(text) - tail + 1)
+}
+
+; Menu.Add with an existing name changes that item instead of adding one, so shortened names must stay unique
+UniqueLabel(label, used) {
+    result := label
+    while used.Has(result)
+        result := label " (" A_Index + 1 ")"
+    used[result] := true
+    return result
 }
 
 ; True for items hidden by the ShowHidden / Exclude settings (files and folders)
@@ -273,6 +302,15 @@ IsSkipped(name, attrib) {
     return false
 }
 
+; Limits the menu height; Windows adds scroll arrows when the items do not fit
+LimitHeight(m) {
+    global maxPx
+    mi := Buffer(A_PtrSize = 8 ? 40 : 28, 0)            ; MENUINFO
+    NumPut("uint", mi.Size, "uint", 0x1, mi)            ; cbSize, fMask = MIM_MAXHEIGHT
+    NumPut("uint", maxPx, mi, 12)                       ; cyMax, 0 = default
+    DllCall("SetMenuInfo", "ptr", m.Handle, "ptr", mi)
+}
+
 ; Fills a submenu right before it is shown
 InitPopup(wParam, lParam, msg, hwnd) {
     global menus
@@ -287,6 +325,7 @@ InitPopup(wParam, lParam, msg, hwnd) {
 
 ; Cursor position, moved out of the taskbar to the nearest point of the monitor's work area
 ClampToWorkArea(&x, &y) {
+    global maxPx, MaxHeight
     CoordMode("Mouse", "Screen")
     MouseGetPos(&x, &y)
     Loop MonitorGetCount() {
@@ -295,6 +334,7 @@ ClampToWorkArea(&x, &y) {
             MonitorGetWorkArea(A_Index, &wl, &wt, &wr, &wb)
             x := Min(Max(x, wl), wr - 1)
             y := Min(Max(y, wt), wb - 1)
+            maxPx := (wb - wt) * MaxHeight // 100
             return
         }
     }
@@ -350,6 +390,17 @@ MenuMsgFilter(code, wParam, lParam) {
                 }
             }
         }
+    }
+    return DllCall("CallNextHookEx", "ptr", 0, "int", code, "ptr", wParam, "ptr", lParam, "ptr")
+}
+
+; Native menus ignore the mouse wheel: while the menu is open, turn it into Up/Down key presses
+WheelHook(code, wParam, lParam) {
+    if code >= 0 && wParam = 0x020A {                   ; WM_MOUSEWHEEL
+        vk := NumGet(lParam, 10, "short") < 0 ? 0x28 : 0x26     ; high word of mouseData: wheel delta
+        Loop 3
+            DllCall("PostMessageW", "ptr", A_ScriptHwnd, "uint", 0x0100, "ptr", vk, "ptr", 0)   ; WM_KEYDOWN
+        return 1
     }
     return DllCall("CallNextHookEx", "ptr", 0, "int", code, "ptr", wParam, "ptr", lParam, "ptr")
 }
