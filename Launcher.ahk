@@ -6,7 +6,7 @@ on every show, so changes appear at once. A shortcut (.lnk) to a folder, includi
 \\server\share, opens in a new Total Commander tab if it is running, otherwise in Explorer.
 
 Show the menu:
-  Win+Z (change with ShowHotkey)  |  double-click on empty taskbar space
+  Win+Z (the letter can be changed or turned off)  |  double-click on empty taskbar space
 
 In the menu:
   Left click / Enter       run the item
@@ -17,32 +17,24 @@ In the menu:
   Mouse wheel              move up / down (scrolls long menus)
   Type text                filter: searches files and folders in all subfolders, every word must match (name or path);
                            Backspace erases, Esc closes, Enter runs the first match
+
+Settings: the "Launcher" item at the top of the tray menu. They are saved to <script name>.ini next to the script
+(created on the first run). Run directly or #Include from another script.
 */
 
 #Requires AutoHotkey v2.0
 #SingleInstance Force
 
-; ===== User settings =====
-Folder          := ExpandEnv("%AppData%\Microsoft\Windows\Start Menu\Programs") ; <------------------------- folder with shortcuts
-ExtraFolder     := DownloadsDir()       ; one more folder: submenu below a separator, searched too ("" = none)
-ShowHotkey      := "#z"                 ; hotkey to show the menu (# = Win)
-TaskbarDblClick := 1                    ; 1 = double-click on empty taskbar space shows the menu
-DarkMenu        := "auto"               ; "auto" = follow the Windows app theme, 1 = dark, 0 = light
-MaxHeight       := 50                   ; max menu height, % of the screen; scroll arrows and wheel above it (0 = full)
-MaxLength       := 60                   ; longer names are shortened with "…" in the middle (0 = no limit)
-SearchMax       := 20                   ; max results shown while filtering (0 = no limit)
-SearchTime      := 1000                 ; max ms to collect files for the filter (0 = no limit)
-ConfirmDelete   := 1                    ; Delete key asks first: 1 = for folders, 2 = for everything, 0 = as Windows does
-ShowHidden      := 0                    ; 1 = show hidden files and folders
-Exclude         := "desktop.ini|Thumbs.db"   ; names never shown, separated by |, * and ? allowed (e.g. "*.tmp")
-Debug           := 0                    ; 1 = message box with taskbar element info on every taskbar click (also copied to the clipboard)
-; =========================
+; Settings, loaded from the ini by ln_Apply
+Folder := "", ExtraFolder := "", ShowHotkey := "", TaskbarDblClick := 1, MaxHeight := 50, MaxLength := 60
+SearchMax := 20, SearchTime := 1000, ConfirmDelete := 1, ShowHidden := 0, Exclude := ""
 
-; The folder can also come from the command line; %Vars% are expanded, so "%AppData%\..." works too
-if A_Args.Length
-    Folder := ExpandEnv(A_Args[1])
+SplitPath(A_LineFile, , &ln_dir, , &ln_name)
+ln_ini    := ln_dir "\" ln_name ".ini"
+ln_window := 0                          ; settings window, 0 = closed
+ln_ctl    := 0                          ; its controls
 
-menus   := Map()                        ; HMENU -> {menu, dir, names, loaded} for the root menu and its submenus
+menus   := Map()                        ; HMENU -> {menu, dir, names, loaded, off, depth} for every menu of ours
 maxPx   := 0                            ; MaxHeight in pixels for the current monitor
 pending := ""                           ; [info, index, "R"|"M"|"D"|"E"|"Q"] set by the menu hook
 query   := ""                           ; text typed while the menu is open (the filter), set by the menu hook
@@ -51,27 +43,9 @@ hookCb := CallbackCreate(MenuMsgFilter, "F", 3)
 wheelCb := CallbackCreate(WheelHook, "F", 3)
 OnMessage(0x0117, InitPopup)            ; WM_INITMENUPOPUP: a submenu is about to open
 
-; Dark/light popup menus via the undocumented uxtheme API (Windows 10 1903+), ignored if unavailable
-dark := DarkMenu
-if DarkMenu = "auto" {
-    dark := 0
-    try dark := !RegRead("HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme")
-}
-try {
-    ux := DllCall("LoadLibrary", "str", "uxtheme", "ptr")
-    DllCall(DllCall("GetProcAddress", "ptr", ux, "ptr", 135, "ptr"), "int", dark ? 2 : 3)   ; SetPreferredAppMode
-    DllCall(DllCall("GetProcAddress", "ptr", ux, "ptr", 136, "ptr"))                        ; FlushMenuThemes
-}
-
-try
-    Hotkey(ShowHotkey, (*) => ShowMenu())
-catch {
-    MsgBox("Invalid hotkey: " ShowHotkey)
-    ExitApp
-}
-
-if TaskbarDblClick
-    Hotkey("~LButton", TaskbarClick)
+ln_Apply()
+A_TrayMenu.Insert("1&", "Launcher", (*) => ln_Settings())
+A_TrayMenu.SetIcon("Launcher", "imageres.dll", 249)
 
 ShowMenu() {
     global menus, pending, Folder, hookCb, wheelCb, query, firstPos
@@ -493,7 +467,7 @@ HotItem() {
 ; Double-click detection on empty taskbar space
 TaskbarClick(*) {
     static last := 0, lx := 0, ly := 0
-    if !TaskbarEmptySpot(&x, &y) {
+    if !TaskbarDblClick || !TaskbarEmptySpot(&x, &y) {
         last := 0
         return
     }
@@ -520,44 +494,23 @@ TaskbarEmptySpot(&x, &y) {
         return false
     ; Containers of the taskbar content (Windows 10 and 11); start button, clock, tray etc. are rejected
     ctrlOk := ctrl = "" || RegExMatch(ctrl, "^(MSTaskListWClass|MSTaskSwWClass|ReBarWindow32|Windows\.UI\.Composition\.DesktopWindowContentBridge)")
-    if !ctrlOk && !Debug
+    if !ctrlOk
         return false
 
     ; Ask UI Automation what is under the cursor; empty space is a container, not a button
     static uia := ""
-    el := 0, type := 0, info := ""
+    el := 0, type := 0
     try {
         if !IsObject(uia)
             uia := ComObject("{FF48DBA4-60EF-4201-AA87-54103EEF594E}", "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")
         ComCall(7, uia, "int64", (y << 32) | (x & 0xFFFFFFFF), "ptr*", &el)   ; ElementFromPoint
         ComCall(21, el, "int*", &type)                                        ; CurrentControlType
-        if Debug
-            info := "UIA class: " UIAString(el, 30) "`nUIA id: " UIAString(el, 29) "`nUIA name: " UIAString(el, 23)
         ObjRelease(el)
-    } catch as e {
-        if Debug
-            DebugBox("UIA error: " e.Message)
+    } catch {
         return false
     }
     ; ToolBar, Pane, Window, Group
-    empty := ctrlOk && (type = 50021 || type = 50033 || type = 50032 || type = 50026)
-    if Debug
-        DebugBox("Window: " cls "`nControl: " ctrl "`nPos: " x ", " y "`nUIA type: " type "`n" info
-            "`nEmpty spot: " (empty ? "yes" : "no"))
-    return empty
-}
-
-DebugBox(text) {
-    A_Clipboard := text
-    MsgBox(text "`n`n(copied to clipboard)", "Launcher debug", 0x40000)
-}
-
-UIAString(el, idx) {
-    p := 0
-    ComCall(idx, el, "ptr*", &p)
-    str := p ? StrGet(p) : ""
-    DllCall("oleaut32\SysFreeString", "ptr", p)
-    return str
+    return type = 50021 || type = 50033 || type = 50032 || type = 50026
 }
 
 ; LMB / Enter (Shift held = run as admin)
@@ -656,4 +609,247 @@ ExpandEnv(s) {
     buf := Buffer(n * 2)
     DllCall("ExpandEnvironmentStringsW", "str", s, "ptr", buf, "uint", n)
     return StrGet(buf)
+}
+
+; ===== Settings =====
+
+; Saved settings; missing values get the defaults
+ln_Read() {
+    global ln_ini
+    get := (key, def) => IniRead(ln_ini, "settings", key, def)
+    num := (key, def) => IsInteger(v := get(key, def)) ? Integer(v) : def
+    return {folder: get("folder", A_Programs), extra: get("extra", DownloadsDir())
+        , hotkey: get("hotkey", "Z"), dblclick: num("dblclick", 1), maxheight: num("maxheight", 50)
+        , maxlength: num("maxlength", 60), searchmax: num("searchmax", 20), searchtime: num("searchtime", 1000)
+        , confirm: num("confirmdelete", 1), hidden: num("showhidden", 0)
+        , exclude: get("exclude", "desktop.ini|Thumbs.db"), theme: get("theme", "system")}
+}
+
+; Writes everything except the theme, which is stored only when its checkbox is clicked
+ln_Write(c) {
+    global ln_ini
+    if !FileExist(ln_ini)
+        FileAppend("[settings]`r`n", ln_ini, "UTF-16")     ; otherwise IniWrite makes an ANSI file
+    for key, value in Map("folder", c.folder, "extra", c.extra, "hotkey", c.hotkey, "dblclick", c.dblclick
+        , "maxheight", c.maxheight, "maxlength", c.maxlength, "searchmax", c.searchmax, "searchtime", c.searchtime
+        , "confirmdelete", c.confirm, "showhidden", c.hidden, "exclude", c.exclude)
+        IniWrite(value, ln_ini, "settings", key)
+}
+
+; Puts the saved settings to work (on start and after Save)
+ln_Apply() {
+    global
+    static hotkeyOn := "", clickOn := false
+    local c := ln_Read()
+    if !FileExist(ln_ini)
+        try ln_Write(c)
+
+    Folder := ExpandEnv(c.folder), ExtraFolder := ExpandEnv(c.extra)
+    ; a folder from the command line wins, only when the script is run directly
+    if A_Args.Length && A_LineFile = A_ScriptFullPath
+        Folder := ExpandEnv(A_Args[1])
+    ShowHotkey := c.hotkey, TaskbarDblClick := c.dblclick
+    MaxHeight := c.maxheight, MaxLength := c.maxlength, SearchMax := c.searchmax, SearchTime := c.searchtime
+    ConfirmDelete := c.confirm, ShowHidden := c.hidden, Exclude := c.exclude
+
+    if hotkeyOn != ""
+        try Hotkey(hotkeyOn, "Off")
+    hotkeyOn := ""
+    if ShowHotkey != "" {
+        try {
+            Hotkey("#" ShowHotkey, ln_Hotkey, "On")
+            hotkeyOn := "#" ShowHotkey
+        } catch
+            MsgBox("Invalid hotkey: Win+" ShowHotkey, "Launcher", "Icon!")
+    }
+    if hotkeyOn = ""                    ; never leave the menu without a way to open it
+        TaskbarDblClick := 1
+    if TaskbarDblClick && !clickOn {
+        Hotkey("~LButton", TaskbarClick)
+        clickOn := true
+    }
+    ln_MenuTheme()
+}
+
+ln_Hotkey(*) {
+    ShowMenu()
+}
+
+ln_IsDark() {
+    theme := ln_Read().theme
+    if theme != "system"
+        return theme = "dark"
+    try return !RegRead("HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme")
+    return false
+}
+
+; Dark/light popup menus via the undocumented uxtheme API (Windows 10 1903+), ignored if unavailable
+ln_MenuTheme() {
+    try {
+        ux := DllCall("LoadLibrary", "str", "uxtheme", "ptr")
+        DllCall(DllCall("GetProcAddress", "ptr", ux, "ptr", 135, "ptr"), "int", ln_IsDark() ? 2 : 3)  ; SetPreferredAppMode
+        DllCall(DllCall("GetProcAddress", "ptr", ux, "ptr", 136, "ptr"))                             ; FlushMenuThemes
+    }
+}
+
+; The settings window. c = values to show (the saved ones by default), pos = where (centered by default)
+ln_Settings(c := 0, pos := "") {
+    global ln_window, ln_ctl
+    if ln_window && pos = "" {
+        ln_window.Show()
+        return
+    }
+    if !c
+        c := ln_Read()
+    dark := ln_IsDark()
+    g := Gui("-MinimizeBox -MaximizeBox", "Launcher settings")
+    if dark
+        g.BackColor := "202020"
+    g.SetFont("s9 " (dark ? "cE0E0E0" : "c000000"), "Segoe UI")
+    edit := dark ? " Background2D2D2D" : ""
+    ctl := {}
+
+    g.AddText("xm ym+4 w110", "Folder")
+    ctl.folder := g.AddEdit("x130 yp-3 w330 r1" edit, c.folder)
+    browse1 := g.AddButton("x+6 yp-1 w30", "…")
+    browse1.OnEvent("Click", (*) => ln_Browse(ctl.folder))
+    g.AddText("xm y+12 w110", "Extra folder")
+    ctl.extra := g.AddEdit("x130 yp-3 w330 r1" edit, c.extra)
+    browse2 := g.AddButton("x+6 yp-1 w30", "…")
+    browse2.OnEvent("Click", (*) => ln_Browse(ctl.extra))
+
+    keys := ["(none)"]
+    for ch in StrSplit("ABCDEFGHIJKMNOPQRSTUVWXYZ0123456789")    ; no L: Windows keeps Win+L
+        keys.Push(ch)
+    Loop 12
+        keys.Push("F" A_Index)
+    chosen := 1
+    for i, k in keys
+        if k = c.hotkey
+            chosen := i
+    g.AddText("xm y+14 w110", "Hotkey")
+    g.AddText("x130 yp", "Win +")
+    ctl.hotkey := g.AddDropDownList("x172 yp-3 w80 Choose" chosen, keys)
+    ctl.dblclick := ln_Check(g, "x130 y+10", "Double-click on empty taskbar space", c.dblclick, &dblText)
+    ctl.dblText := dblText, ctl.color := dark ? "cE0E0E0" : "c000000"
+
+    number := (label, value, hint) => (
+        g.AddText("xm y+12 w110", label),
+        e := g.AddEdit("x130 yp-3 w80 r1 Number" edit, value),
+        g.AddText("x+8 yp+3", hint),
+        e)
+    ctl.maxheight  := number("Menu height", c.maxheight, "% of the screen, 0 = full")
+    ctl.maxlength  := number("Name length", c.maxlength, "characters, 0 = no limit")
+    ctl.searchmax  := number("Search results", c.searchmax, "0 = no limit")
+    ctl.searchtime := number("Search time", c.searchtime, "ms to collect files, 0 = no limit")
+
+    g.AddText("xm y+14 w110", "Confirm Delete")
+    ctl.confirm := g.AddDropDownList("x130 yp-3 w160 Choose" (c.confirm = 2 ? 2 : c.confirm = 0 ? 3 : 1)
+        , ["for folders", "for everything", "as Windows does"])
+    ctl.hidden := ln_Check(g, "x130 y+10", "Show hidden files", c.hidden)
+    g.AddText("xm y+14 w110", "Exclude")
+    ctl.exclude := g.AddEdit("x130 yp-3 w366 r1" edit, c.exclude)
+    g.AddText("x130 y+4", "names separated by |, * and ? allowed")
+
+    themeBox := ln_Check(g, "xm y+22", "Dark theme", dark, &themeText, (*) => ln_ToggleTheme())
+    save := g.AddButton("x324 yp-5 w82 Default", "Save")
+    save.OnEvent("Click", (*) => ln_Save())
+    cancel := g.AddButton("x+8 yp w82", "Cancel")
+    cancel.OnEvent("Click", (*) => ln_Close())
+    g.OnEvent("Close", (*) => ln_Close())
+    g.OnEvent("Escape", (*) => ln_Close())
+
+    ctl.hotkey.OnEvent("Change", (*) => ln_KeepOneTrigger())
+
+    if dark {
+        try DllCall("dwmapi\DwmSetWindowAttribute", "ptr", g.Hwnd, "int", 20, "int*", 1, "int", 4)   ; title bar
+        for hwnd, control in g
+            try DllCall("uxtheme\SetWindowTheme", "ptr", hwnd, "str"
+                , control.Type = "Edit" || control.Type = "DDL" ? "DarkMode_CFD" : "DarkMode_Explorer", "ptr", 0)
+    }
+    ln_window := g, ln_ctl := ctl
+    ln_KeepOneTrigger()
+    g.Show(pos)
+    save.Focus()                        ; not a path field, so long paths are shown from the start
+}
+
+; A checkbox with its own text label: a themed checkbox ignores the text color in the dark theme.
+; text receives the label control, action (optional) runs after every click
+ln_Check(g, place, label, value, &text := 0, action := 0) {
+    box := g.AddCheckbox(place " w18 h18" (value ? " Checked" : ""))
+    text := g.AddText("x+2 yp+1", label)
+    text.OnEvent("Click", (*) => box.Enabled && (box.Value := !box.Value, action && action()))
+    if action
+        box.OnEvent("Click", action)
+    return box
+}
+
+; The menu must stay reachable: without a hotkey the double-click is checked and grayed out
+ln_KeepOneTrigger() {
+    global ln_ctl
+    none := ln_ctl.hotkey.Value = 1
+    if none
+        ln_ctl.dblclick.Value := 1
+    ln_ctl.dblclick.Enabled := !none
+    ln_ctl.dblText.SetFont(none ? "c808080" : ln_ctl.color)     ; a disabled text control looks embossed
+}
+
+ln_Browse(box) {
+    global ln_window
+    ln_window.Opt("+OwnDialogs")
+    if dir := DirSelect("*" ExpandEnv(box.Value), 3)
+        box.Value := dir
+}
+
+; Values currently in the window
+ln_Values() {
+    global ln_ctl
+    int := (box) => IsInteger(box.Value) ? Integer(box.Value) : 0
+    return {folder: Trim(ln_ctl.folder.Value), extra: Trim(ln_ctl.extra.Value)
+        , hotkey: ln_ctl.hotkey.Value = 1 ? "" : ln_ctl.hotkey.Text, dblclick: ln_ctl.dblclick.Value
+        , maxheight: Min(int(ln_ctl.maxheight), 100), maxlength: int(ln_ctl.maxlength)
+        , searchmax: int(ln_ctl.searchmax), searchtime: int(ln_ctl.searchtime)
+        , confirm: [1, 2, 0][ln_ctl.confirm.Value], hidden: ln_ctl.hidden.Value
+        , exclude: Trim(ln_ctl.exclude.Value)}
+}
+
+ln_Save() {
+    global ln_window
+    c := ln_Values()
+    ln_window.Opt("+OwnDialogs")
+    if !DirExist(ExpandEnv(c.folder)) {
+        MsgBox("Folder not found:`n" c.folder, "Launcher", "Icon!")
+        return
+    }
+    if c.extra != "" && !DirExist(ExpandEnv(c.extra)) {
+        MsgBox("Extra folder not found (leave it empty to turn it off):`n" c.extra, "Launcher", "Icon!")
+        return
+    }
+    try ln_Write(c)
+    catch as e {
+        MsgBox("Cannot save the settings:`n" e.Message, "Launcher", "Icon!")
+        return
+    }
+    ln_Close()
+    ln_Apply()
+}
+
+ln_Close() {
+    global ln_window, ln_ctl
+    ln_window.Destroy()
+    ln_window := 0, ln_ctl := 0
+}
+
+; Saves the chosen theme and redraws the window in the same place, keeping what is typed in it
+ln_ToggleTheme() {
+    global ln_ini, ln_window
+    theme := ln_IsDark() ? "light" : "dark"
+    c := ln_Values()
+    ln_window.GetPos(&x, &y)
+    if !FileExist(ln_ini)
+        FileAppend("[settings]`r`n", ln_ini, "UTF-16")
+    try IniWrite(theme, ln_ini, "settings", "theme")
+    ln_Close()
+    ln_MenuTheme()
+    ln_Settings(c, "x" x " y" y)
 }
