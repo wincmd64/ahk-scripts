@@ -6,7 +6,8 @@
                 - paste the snip into MS Paint
                 - paste the snip into a custom user editor (e.g., IrfanView)
                 - recognize the text (built-in Windows OCR) and open it in Notepad
-                - upload the snip to imgbb.com and copy the link (needs the API key in %AppData%\imgbb)
+                - upload the snip to catbox.moe and copy the link (anonymously, no key needed;
+                  the file is removed after 2 years without access)
                 Menu items for programs that are not found are not shown.
 */
 
@@ -23,9 +24,6 @@ global DoubleTapTime := 200
 ; OCR: the snip is enlarged this many times before recognition (small text is read better).
 ; 1 = no enlarging.
 global OcrScale := 2
-
-; imgbb API key file (first line is the key), the same file as in uploader_Q.bat
-global ImgbbKeyFile := A_AppData "\imgbb"
 
 ; Overlays:
 GroupAdd "SnipOverlay", "ahk_exe ScreenClippingHost.exe" ; Windows 10
@@ -48,7 +46,7 @@ $PrintScreen:: {
 
 ; Builds the menu from the programs that actually exist
 BuildSnipMenu() {
-    global UserEditorPath, ImgbbKeyFile
+    global UserEditorPath
     m := Menu()
     AddPasteItem(m, "&Paint", "mspaint.exe")
     AddPasteItem(m, "", UserEditorPath)                 ; label = exe file name
@@ -58,11 +56,9 @@ BuildSnipMenu() {
     if notepad
         try m.SetIcon("&Text (OCR) in Notepad", notepad, 1)
 
-    if FileExist(ImgbbKeyFile) {
-        m.Add()
-        m.Add("&Upload to imgbb.com", (*) => ImgbbUpload())
-        try m.SetIcon("&Upload to imgbb.com", A_WinDir "\System32\shell32.dll", 131)   ; same icon as in uploader_Q.bat (shell32.dll,130)
-    }
+    m.Add()
+    m.Add("&Upload to catbox.moe", (*) => CatboxUpload())
+    try m.SetIcon("&Upload to catbox.moe", A_WinDir "\System32\shell32.dll", 131)   ; same icon as in uploader_Q.bat (shell32.dll,130)
     return m
 }
 
@@ -208,40 +204,36 @@ try {
     ToolTip
 }
 
-; clipboard image -> temp PNG -> imgbb.com (curl) -> link to the clipboard
-ImgbbUpload() {
+; clipboard image -> temp PNG -> catbox.moe (curl) -> link to the clipboard
+CatboxUpload() {
     static script := "
     (
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 try {
-    $keyFile = Join-Path $env:APPDATA 'imgbb'
-    $key = (Get-Content -LiteralPath $keyFile -TotalCount 1)
-    if ($key) { $key = $key.Trim() }
-    if (-not $key) { throw 'imgbb API key file is empty' }
-
     $img = [Windows.Forms.Clipboard]::GetImage()
     if (-not $img) { throw 'No image in clipboard' }
-    $png = Join-Path $env:TEMP 'imgbb_snip.png'
+    $png = Join-Path $env:TEMP 'catbox_snip.png'
     $img.Save($png, [Drawing.Imaging.ImageFormat]::Png)
     $img.Dispose()
 
-    $json = & curl.exe -s -F ('image=@' + $png) ('https://api.imgbb.com/1/upload?key=' + $key)
+    $reply = (& curl.exe -s -F 'reqtype=fileupload' -F ('fileToUpload=@' + $png) 'https://catbox.moe/user/api.php') -join ''
     $code = $LASTEXITCODE
     Remove-Item $png -ErrorAction SilentlyContinue
-    if ($code -ne 0 -or -not $json) { throw ('curl failed, exit code ' + $code) }
+    if ($code -ne 0) { throw ('curl failed, exit code ' + $code) }
 
-    $r = ($json -join '') | ConvertFrom-Json
-    if (-not $r.data.url) { throw ('Upload failed: ' + ($json -join '')) }
-    Set-Clipboard -Value $r.data.url
+    # The reply is plain text: the link, or an error message
+    $reply = $reply.Trim()
+    if ($reply -notmatch '^https://files\.catbox\.moe/\S+$') { throw ('Upload failed: ' + $reply) }
+    Set-Clipboard -Value $reply
 } catch {
-    [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'PrtScnExt imgbb') | Out-Null
+    [Windows.Forms.MessageBox]::Show($_.Exception.Message, 'PrtScnExt catbox') | Out-Null
     exit 1
 }
     )"
 
     ToolTip "Uploading..."
-    RunWait PsCommand("imgbb", script), , "Hide"
+    RunWait PsCommand("catbox", script), , "Hide"
     if RegExMatch(A_Clipboard, "^https?://\S+$") {      ; on success the link is in the clipboard
         ToolTip "Link copied: " A_Clipboard
         SetTimer(() => ToolTip(), -3000)
