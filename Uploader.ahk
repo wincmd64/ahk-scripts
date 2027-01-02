@@ -103,6 +103,7 @@ LV := Main.AddListView("xm ym w800 h260 NoSort +LV0x10000", ["File", "Size", "St
 for i, w in [250, 65, 130, 216, 115]
     LV.ModifyCol(i, w)
 LV.ModifyCol(2, "Right")
+SendMessage(0x104A, 0, 0, LV)       ; LVM_SETTOOLTIPS: no own tooltips of the list, see TrackTip
 LV.OnEvent("DoubleClick", (ctl, row) => row && CopyText(Items[row].link, "Link copied"))
 LV.OnEvent("ContextMenu", ShowRowMenu)
 LV.OnEvent("ItemSelect", ShowStatus)
@@ -121,7 +122,7 @@ Main.OnEvent("Escape", (*) => CloseApp())
 OnExit(Cleanup)
 OnMessage(0x4A, OnCopyData)     ; WM_COPYDATA: files from another instance
 OnMessage(0x06, OnActivate)     ; WM_ACTIVATE: the key file could have been edited
-HostTip := 0                    ; host button under the mouse
+Tip := {key: "", text: ""}      ; what is under the mouse and its tooltip
 OnMessage(0x200, TrackTip)      ; WM_MOUSEMOVE
 Dark := false                   ; set by ApplyTheme
 OnMessage(0x91, DrawMenuBar)    ; undocumented messages, the only way to get a dark menu bar
@@ -697,6 +698,7 @@ ToggleOneFolder() {
 
 ; Every command works with all selected rows
 ShowRowMenu(ctl, row, isRightClick, *) {
+    HideTip()
     if isRightClick && (col := HeaderColumn()) >= 0
         return ShowHeaderMenu(col)
     sel := SelectedItems()
@@ -812,26 +814,62 @@ NoKey(host) => host.key = "need" && !GetKey(host)
 ; Own tracking instead of a tooltip control: a disabled button gets no mouse messages,
 ; and "API key missing" is needed exactly there
 TrackTip(*) {
-    global HostTip
-    pt := Buffer(8), rc := Buffer(16), index := 0
-    DllCall("GetCursorPos", "ptr", pt)
-    for i, btn in HostBtns {
-        DllCall("GetWindowRect", "ptr", btn.Hwnd, "ptr", rc)
-        if DllCall("PtInRect", "ptr", rc, "int64", NumGet(pt, "int64"))
-            index := i
-    }
-    if index = HostTip
+    global Tip
+    found := TipUnderMouse()
+    if found.key = Tip.key
         return
-    HostTip := index
+    Tip := found
     ToolTip()
-    SetTimer(TrackTip, index ? 100 : 0)     ; notices when the mouse leaves the window
-    SetTimer(ShowTip, index ? -400 : 0)
+    SetTimer(TrackTip, Tip.key != "" ? 100 : 0)     ; notices when the mouse leaves the window
+    SetTimer(ShowTip, Tip.key != "" ? -400 : 0)
 }
 
 ShowTip() {
-    if HostTip
-        ToolTip((NoKey(Hosts[HostTip]) ? "API key missing`n" : "") Hosts[HostTip].info)
+    if Tip.key != ""
+        ToolTip(Tip.text)
 }
+
+HideTip() {
+    SetTimer(ShowTip, 0)
+    ToolTip()
+}
+
+; Limits for a host button, full text for a cell or the bottom line that does not fit ("...")
+TipUnderMouse() {
+    pt := Buffer(8)
+    DllCall("GetCursorPos", "ptr", pt)
+    xy := NumGet(pt, "int64")
+    under := DllCall("WindowFromPoint", "int64", xy, "ptr")
+    if under = LV.Hwnd {
+        hit := Buffer(24, 0)                            ; LVHITTESTINFO
+        NumPut("int64", xy, hit)
+        DllCall("ScreenToClient", "ptr", LV.Hwnd, "ptr", hit)
+        SendMessage(0x1039, 0, hit, LV)                 ; LVM_SUBITEMHITTEST
+        row := NumGet(hit, 12, "int") + 1, col := NumGet(hit, 16, "int") + 1
+        if row && col {
+            text := LV.GetText(row, col)
+            if TextWidth(text) + (col = 1 ? 8 : 12) * A_ScreenDPI // 96 > GetColWidth(col)      ; + cell padding
+                return {key: row "|" col "|" text, text: text}
+        }
+        return {key: "", text: ""}
+    }
+    for i, btn in HostBtns
+        if IsOver(btn, xy)
+            return {key: "host" i, text: (NoKey(Hosts[i]) ? "API key missing`n" : "") Hosts[i].info}
+    if IsOver(Info, xy, &width) && TextWidth(Info.Text) > width
+        return {key: "info|" Info.Text, text: Info.Text}
+    return {key: "", text: ""}
+}
+
+IsOver(ctl, xy, &width := 0) {
+    rc := Buffer(16)
+    DllCall("GetWindowRect", "ptr", ctl.Hwnd, "ptr", rc)
+    width := NumGet(rc, 8, "int") - NumGet(rc, 0, "int")
+    return DllCall("PtInRect", "ptr", rc, "int64", xy)
+}
+
+; In the font of the list, in pixels: LVM_GETSTRINGWIDTH
+TextWidth(text) => SendMessage(0x1057, 0, StrPtr(text), LV)
 
 OnActivate(wParam, lParam, msg, hwnd) {
     if hwnd = Main.Hwnd && (wParam & 0xFFFF)
@@ -887,7 +925,7 @@ ShowHeaderMenu(col) {
 FitColumn(col) {
     SetColWidth(col, -1)                        ; LVSCW_AUTOSIZE
     title := LV.GetText(0, col)
-    SetColWidth(col, Max(GetColWidth(col), SendMessage(0x1057, 0, StrPtr(title), LV) + 16 * A_ScreenDPI // 96))
+    SetColWidth(col, Max(GetColWidth(col), TextWidth(title) + 16 * A_ScreenDPI // 96))
 }
 
 FitAllColumns() {
